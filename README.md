@@ -28,7 +28,7 @@ The core idea is simple:
 - Export your timetable as a PDF.
 - Preserve completed semesters so historical data can be viewed and previous semesters can be reactivated.
 
-The application is designed around a **maximum allowed absences** model. It does not calculate attendance percentage from total classes conducted — it focuses directly on answering: *"How many more absences can I take?"*
+The application is designed around a **maximum allowed absences** model. It does not calculate attendance percentage from total classes conducted — it focuses directly on answering: _"How many more absences can I take?"_
 
 ---
 
@@ -51,20 +51,20 @@ The Dashboard provides a high-level view of the active semester.
 
 **Summary Statistics:**
 
-| Card | Data |
-|------|------|
-| Total Courses | Number of courses in the active semester |
-| Total Absences | Sum of all absences across courses |
-| Absences Remaining | Sum of remaining allowances |
-| Semester Health | Overall status (Excellent / Good / Warning / Critical) |
+| Card               | Data                                                   |
+| ------------------ | ------------------------------------------------------ |
+| Total Courses      | Number of courses in the active semester               |
+| Total Absences     | Sum of all absences across courses                     |
+| Absences Remaining | Sum of remaining allowances                            |
+| Semester Health    | Overall status (Excellent / Good / Warning / Critical) |
 
 **Semester Health Indicators:**
 
-| Status | Meaning |
-|--------|---------|
-| 🟢 Safe | More than 2 absences remaining |
-| 🟡 Warning | 1–2 absences remaining |
-| 🔴 Critical | 0 absences remaining |
+| Status      | Meaning                        |
+| ----------- | ------------------------------ |
+| 🟢 Safe     | More than 2 absences remaining |
+| 🟡 Warning  | 1–2 absences remaining         |
+| 🔴 Critical | 0 absences remaining           |
 
 **Course Attendance Overview** — each course displays a progress bar, absences used vs. allowed, remaining count, and status badge.
 
@@ -81,11 +81,13 @@ The Dashboard provides a high-level view of the active semester.
 Users can manage their academic semesters from a dedicated page.
 
 **Active semester** displays:
+
 - Semester name, start date, end date
 - Active status badge
 - Edit and End/Deactivate actions
 
 **Previous semesters** are preserved (not deleted) and support:
+
 - Historical view with course count, total absences, and allowed absences
 - Per-course absence breakdown
 - Reactivation
@@ -120,12 +122,14 @@ Status: 🟢 Safe
 Users can record absences against courses in the active semester.
 
 Each absence includes:
+
 - Course selection
 - Date
 - Reason (from saved reasons or custom)
 - Optional note
 
 Features:
+
 - Add, edit, and delete absences
 - Saved reasons library (personal, reusable)
 - Custom reason with option to save for later
@@ -139,12 +143,14 @@ Features:
 Build and manage a weekly class timetable for the active semester.
 
 **Timetable Grid:**
+
 - Weekly calendar view (Monday–Sunday)
 - Color-coded course blocks
 - Shows course name, code, time, room, and instructor
 - Click to add or edit entries
 
 **Timetable Entry Form:**
+
 - Course selection
 - Day of the week
 - Start and end time
@@ -152,6 +158,7 @@ Build and manage a weekly class timetable for the active semester.
 - Instructor (auto-populated from course)
 
 **PDF Export:**
+
 - Download your timetable as a formatted PDF
 - Table layout with days as columns and time slots as rows
 - Color-coded to match the grid
@@ -189,6 +196,7 @@ Build and manage a weekly class timetable for the active semester.
 ### 📱 Responsive Design
 
 The UI is fully responsive across:
+
 - Desktop
 - Laptop
 - Tablet
@@ -390,14 +398,14 @@ Absence Reasons
 
 ### Database Tables
 
-| Table | Key Fields | Notes |
-|-------|-----------|-------|
-| `profiles` | id, email, full_name | Auto-created on signup via trigger |
-| `semesters` | name, start_date, end_date, is_active | Only one active at a time |
-| `courses` | name, code, instructor, max_absences | Belongs to a semester |
-| `absences` | date, reason, note | Belongs to a course |
-| `absence_reasons` | reason | User's reusable reasons |
-| `timetable` | day, start_time, end_time, room, instructor | Weekly schedule entries |
+| Table             | Key Fields                                  | Notes                              |
+| ----------------- | ------------------------------------------- | ---------------------------------- |
+| `profiles`        | id, email, full_name                        | Auto-created on signup via trigger |
+| `semesters`       | name, start_date, end_date, is_active       | Only one active at a time          |
+| `courses`         | name, code, instructor, max_absences        | Belongs to a semester              |
+| `absences`        | date, reason, note                          | Belongs to a course                |
+| `absence_reasons` | reason                                      | User's reusable reasons            |
+| `timetable`       | day, start_time, end_time, room, instructor | Weekly schedule entries            |
 
 All tables use UUIDs, have RLS policies, and cascade deletes where appropriate.
 
@@ -413,11 +421,11 @@ Remaining Absences = Maximum Allowed Absences − Absences Taken
 
 Course status:
 
-| Remaining | Status |
-|-----------|--------|
-| > 2 | 🟢 Safe |
-| 1–2 | 🟡 Warning |
-| 0 | 🔴 Critical |
+| Remaining | Status      |
+| --------- | ----------- |
+| > 2       | 🟢 Safe     |
+| 1–2       | 🟡 Warning  |
+| 0         | 🔴 Critical |
 
 Overall semester health is derived from the worst-performing course.
 
@@ -538,7 +546,7 @@ Environment variables must be configured in Vercel project settings since `.env.
 
 ### Why maximum allowed absences?
 
-The project focuses on the student's absence allowance instead of requiring students to track total classes conducted, classes attended, and attendance percentage. This directly answers: *"How many more absences can I take?"*
+The project focuses on the student's absence allowance instead of requiring students to track total classes conducted, classes attended, and attendance percentage. This directly answers: _"How many more absences can I take?"_
 
 ### Why keep completed semesters?
 
@@ -553,23 +561,18 @@ A timetable gives students a complete view of their weekly schedule alongside ab
 ## 📈 Future Improvements
 
 ### v1.1
+
 - Improved landing page
 - Application branding/logo refinement
 - Improved mobile navigation
 - Better notifications
 
 ### v1.2
+
 - Attendance trends and analytics
 - Calendar view
 - Data export enhancements
 - Semester statistics
-
-### v2.0
-- Progressive Web App (PWA)
-- Installable mobile experience
-- Push notifications/reminders
-- Advanced recovery planning
-- Advanced analytics
 
 ---
 
