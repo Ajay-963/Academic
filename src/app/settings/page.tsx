@@ -1,12 +1,67 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useState, useSyncExternalStore } from "react";
 
 import AcademicLogo from "@/app/components/AcademicLogo";
 import { createClient } from "@/lib/supabase/client";
 
+const DEFAULT_NOTIFICATIONS = {
+  attendance: true,
+  classes: true,
+  academic: true,
+};
+
+let cachedNotificationsRaw: string | null = null;
+let cachedNotifications = DEFAULT_NOTIFICATIONS;
+
+function subscribeNotifications(callback: () => void) {
+  window.addEventListener("storage", callback);
+  window.addEventListener("academic-notifications-change", callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener("academic-notifications-change", callback);
+  };
+}
+
+function getNotificationsSnapshot() {
+  const raw = localStorage.getItem("academic-notification-preferences");
+
+  if (!raw) {
+    cachedNotificationsRaw = null;
+    cachedNotifications = DEFAULT_NOTIFICATIONS;
+    return DEFAULT_NOTIFICATIONS;
+  }
+
+  if (raw === cachedNotificationsRaw) {
+    return cachedNotifications;
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    cachedNotificationsRaw = raw;
+    cachedNotifications = {
+      attendance:
+        typeof parsed.attendance === "boolean" ? parsed.attendance : true,
+      classes: typeof parsed.classes === "boolean" ? parsed.classes : true,
+      academic:
+        typeof parsed.academic === "boolean" ? parsed.academic : true,
+    };
+    return cachedNotifications;
+  } catch {
+    cachedNotificationsRaw = raw;
+    cachedNotifications = DEFAULT_NOTIFICATIONS;
+    return DEFAULT_NOTIFICATIONS;
+  }
+}
+
+function getNotificationsServerSnapshot() {
+  return DEFAULT_NOTIFICATIONS;
+}
+
 export default function SettingsPage() {
+  const router = useRouter();
   const [signingOut, setSigningOut] = useState(false);
 
   const [message, setMessage] = useState("");
@@ -25,57 +80,25 @@ export default function SettingsPage() {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   // Notification preferences
-  const [notifications, setNotifications] = useState({
-    attendance: true,
-    classes: true,
-    academic: true,
-  });
-
-  useEffect(() => {
-    const savedNotifications = localStorage.getItem(
-      "academic-notification-preferences",
-    );
-
-    if (!savedNotifications) {
-      return;
-    }
-
-    try {
-      const parsed = JSON.parse(savedNotifications);
-
-      setNotifications({
-        attendance:
-          typeof parsed.attendance === "boolean"
-            ? parsed.attendance
-            : true,
-        classes:
-          typeof parsed.classes === "boolean" ? parsed.classes : true,
-        academic:
-          typeof parsed.academic === "boolean"
-            ? parsed.academic
-            : true,
-      });
-    } catch {
-      // Ignore invalid local notification preferences.
-    }
-  }, []);
+  const notifications = useSyncExternalStore(
+    subscribeNotifications,
+    getNotificationsSnapshot,
+    getNotificationsServerSnapshot,
+  );
 
   function toggleNotification(
     key: "attendance" | "classes" | "academic",
   ) {
-    setNotifications((current) => {
-      const updated = {
-        ...current,
-        [key]: !current[key],
-      };
+    const updated = {
+      ...notifications,
+      [key]: !notifications[key],
+    };
 
-      localStorage.setItem(
-        "academic-notification-preferences",
-        JSON.stringify(updated),
-      );
-
-      return updated;
-    });
+    localStorage.setItem(
+      "academic-notification-preferences",
+      JSON.stringify(updated),
+    );
+    window.dispatchEvent(new Event("academic-notifications-change"));
 
     setMessage("Notification preferences saved.");
     setError("");
@@ -96,7 +119,8 @@ export default function SettingsPage() {
       return;
     }
 
-    window.location.href = "/login";
+    router.replace("/login");
+    router.refresh();
   }
 
   function openPasswordForm() {

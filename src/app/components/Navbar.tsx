@@ -3,8 +3,25 @@
 import AcademicLogo from "@/app/components/AcademicLogo";
 import { createClient } from "@/lib/supabase/client";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
+
+function subscribeTheme(callback: () => void) {
+  window.addEventListener("storage", callback);
+  window.addEventListener("academic-theme-change", callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener("academic-theme-change", callback);
+  };
+}
+
+function getThemeSnapshot() {
+  return localStorage.getItem("theme") === "dark";
+}
+
+function getThemeServerSnapshot() {
+  return false;
+}
 
 const navigationItems = [
   {
@@ -30,13 +47,17 @@ type ProfileData = {
 };
 
 export default function Navbar() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const router = useRouter();
   const pathname = usePathname();
 
   const accountMenuRef = useRef<HTMLDivElement>(null);
 
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useSyncExternalStore(
+    subscribeTheme,
+    getThemeSnapshot,
+    getThemeServerSnapshot
+  );
   const [menuOpen, setMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
@@ -51,21 +72,25 @@ export default function Navbar() {
   const isPublicPage =
     pathname === "/" ||
     pathname === "/login" ||
-    pathname === "/signup";
+    pathname === "/signup" ||
+    pathname === "/reset-password";
 
   /*
-   * Load the saved theme and authenticated account information.
+   * Sync the saved theme class to the root document element.
    */
   useEffect(() => {
-    const savedTheme = localStorage.getItem("theme");
+    document.documentElement.classList.toggle("dark", darkMode);
+  }, [darkMode]);
 
-    if (savedTheme === "dark") {
-      document.documentElement.classList.add("dark");
-      setDarkMode(true);
-    } else {
-      document.documentElement.classList.remove("dark");
-      setDarkMode(false);
+  /*
+   * Load and keep authenticated account information in sync.
+   */
+  useEffect(() => {
+    if (isPublicPage) {
+      return;
     }
+
+    let cancelled = false;
 
     async function loadAccount() {
       setAccountLoading(true);
@@ -80,7 +105,9 @@ export default function Navbar() {
           error: userError,
         } = await supabase.auth.getUser();
 
-        if (userError || !user) {
+        let activeUser = !userError ? user : null;
+
+        if (!activeUser) {
           /*
            * If getUser does not immediately return the user,
            * try the existing local session as a safe fallback.
@@ -89,42 +116,20 @@ export default function Navbar() {
             data: { session },
           } = await supabase.auth.getSession();
 
-          if (!session?.user) {
+          activeUser = session?.user ?? null;
+        }
+
+        if (!activeUser) {
+          if (!cancelled) {
             setUserName("");
             setUserEmail("");
-            setAccountLoading(false);
-            return;
           }
-
-          const sessionUser = session.user;
-
-          setUserEmail(sessionUser.email ?? "");
-
-          const metadataName =
-            typeof sessionUser.user_metadata?.full_name === "string"
-              ? sessionUser.user_metadata.full_name.trim()
-              : "";
-
-          if (metadataName) {
-            setUserName(metadataName);
-          } else {
-            const { data: profileData } = await supabase
-              .from("profiles")
-              .select("full_name")
-              .eq("id", sessionUser.id)
-              .maybeSingle<ProfileData>();
-
-            setUserName(profileData?.full_name?.trim() ?? "");
-          }
-
-          setAccountLoading(false);
           return;
         }
 
-        /*
-         * Email comes directly from Supabase Auth.
-         */
-        setUserEmail(user.email ?? "");
+        if (!cancelled) {
+          setUserEmail(activeUser.email ?? "");
+        }
 
         /*
          * Prefer the profile table because Profile page also
@@ -133,7 +138,7 @@ export default function Navbar() {
         const { data: profileData } = await supabase
           .from("profiles")
           .select("full_name")
-          .eq("id", user.id)
+          .eq("id", activeUser.id)
           .maybeSingle<ProfileData>();
 
         const profileName = profileData?.full_name?.trim() ?? "";
@@ -142,24 +147,54 @@ export default function Navbar() {
          * If the profile has no name, use Supabase metadata.
          */
         const metadataName =
-          typeof user.user_metadata?.full_name === "string"
-            ? user.user_metadata.full_name.trim()
+          typeof activeUser.user_metadata?.full_name === "string"
+            ? activeUser.user_metadata.full_name.trim()
             : "";
 
-        setUserName(profileName || metadataName);
+        if (!cancelled) {
+          setUserName(profileName || metadataName);
+        }
       } catch {
         /*
          * Do not break the entire Navbar if account loading fails.
          */
-        setUserName("");
-        setUserEmail("");
+        if (!cancelled) {
+          setUserName("");
+          setUserEmail("");
+        }
       } finally {
-        setAccountLoading(false);
+        if (!cancelled) {
+          setAccountLoading(false);
+        }
       }
     }
 
-    loadAccount();
-  }, [supabase]);
+    void loadAccount();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        setUserName("");
+        setUserEmail("");
+        setAccountLoading(false);
+        return;
+      }
+
+      if (
+        event === "SIGNED_IN" ||
+        event === "TOKEN_REFRESHED" ||
+        event === "USER_UPDATED"
+      ) {
+        void loadAccount();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
+  }, [supabase, isPublicPage, pathname]);
 
   /*
    * Prevent the page behind the mobile drawer from scrolling.
@@ -228,17 +263,8 @@ export default function Navbar() {
   }, [accountMenuOpen]);
 
   function toggleDarkMode() {
-    const nextDarkMode = !darkMode;
-
-    setDarkMode(nextDarkMode);
-
-    if (nextDarkMode) {
-      document.documentElement.classList.add("dark");
-      localStorage.setItem("theme", "dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-      localStorage.setItem("theme", "light");
-    }
+    localStorage.setItem("theme", darkMode ? "light" : "dark");
+    window.dispatchEvent(new Event("academic-theme-change"));
   }
 
   function closeMenu() {

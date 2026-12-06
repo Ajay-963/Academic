@@ -1,6 +1,6 @@
    "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { jsPDF } from "jspdf";
 import type {
@@ -97,7 +97,7 @@ function sanitizeFileName(value: string) {
 
 
 export default function SemesterPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [semester, setSemester] =
     useState<Semester | null>(null);
@@ -107,6 +107,9 @@ export default function SemesterPage() {
 
   const [selectedSemester, setSelectedSemester] =
     useState<Semester | null>(null);
+
+  const [activeCourses, setActiveCourses] =
+    useState<Course[]>([]);
 
   const [selectedCourses, setSelectedCourses] =
     useState<Course[]>([]);
@@ -129,27 +132,6 @@ const [showTimetableForm, setShowTimetableForm] =
 const [editingTimetableEntry, setEditingTimetableEntry] =
   useState<TimetableEntry | null>(null);
 
-const [timetableCourseId, setTimetableCourseId] =
-  useState("");
-
-const [timetableDays, setTimetableDays] =
-  useState<number[]>([]);
-
-const [timetableStartTime, setTimetableStartTime] =
-  useState("");
-
-const [timetableEndTime, setTimetableEndTime] =
-  useState("");
-
-const [timetableVenue, setTimetableVenue] =
-  useState("");
-
-const [timetableNotes, setTimetableNotes] =
-  useState("");
-
-const [timetableSaving, setTimetableSaving] =
-  useState(false);
-
   const [name, setName] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -164,15 +146,135 @@ const [timetableSaving, setTimetableSaving] =
   const [activatingId, setActivatingId] =
     useState<string | null>(null);
 
-  useEffect(() => {
-    loadSemesters();
-  }, []);
+  // =========================================================
+  // LOAD TIMETABLE & ACTIVE COURSES
+  // =========================================================
+
+  const loadActiveCourses = useCallback(
+    async (semesterId: string, userId: string) => {
+      const {
+        data: activeCourseData,
+        error: activeCourseError,
+      } = await supabase
+        .from("courses")
+        .select(
+          "id, name, code, instructor, max_absences"
+        )
+        .eq("user_id", userId)
+        .eq("semester_id", semesterId)
+        .order("name");
+
+      if (activeCourseError) {
+        setMessage(
+          `Failed to load current semester courses: ${activeCourseError.message}`
+        );
+        setActiveCourses([]);
+        return false;
+      }
+
+      setActiveCourses(activeCourseData ?? []);
+      return true;
+    },
+    [supabase]
+  );
+
+  const loadTimetable = useCallback(
+    async (semesterId: string) => {
+      setTimetableLoading(true);
+
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (!user) {
+        setTimetableLoading(false);
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from("timetable_entries")
+        .select(
+          `
+          id,
+          user_id,
+          semester_id,
+          course_id,
+          day_of_week,
+          start_time,
+          end_time,
+          venue,
+          notes,
+          created_at,
+          courses (
+            id,
+            name,
+            code,
+            instructor
+          )
+        `
+        )
+        .eq("user_id", user.id)
+        .eq("semester_id", semesterId)
+        .order("day_of_week")
+        .order("start_time");
+
+      if (error) {
+        setMessage(
+          `Failed to load timetable: ${error.message}`
+        );
+        setTimetableLoading(false);
+        return;
+      }
+
+      const entries: TimetableEntry[] = [];
+      const courses: TimetableCourse[] = [];
+
+      for (const item of data ?? []) {
+        const course = item.courses as
+          | TimetableCourse
+          | TimetableCourse[]
+          | null;
+
+        const normalizedCourse = Array.isArray(course)
+          ? course[0]
+          : course;
+
+        entries.push({
+          id: item.id,
+          user_id: item.user_id,
+          semester_id: item.semester_id,
+          course_id: item.course_id,
+          day_of_week: item.day_of_week,
+          start_time: item.start_time,
+          end_time: item.end_time,
+          venue: item.venue,
+          notes: item.notes,
+          created_at: item.created_at,
+        });
+
+        if (
+          normalizedCourse &&
+          !courses.some(
+            (existing) =>
+              existing.id === normalizedCourse.id
+          )
+        ) {
+          courses.push(normalizedCourse);
+        }
+      }
+
+      setTimetableEntries(entries);
+      setTimetableCourses(courses);
+      setTimetableLoading(false);
+    },
+    [supabase]
+  );
 
   // =========================================================
   // LOAD ALL SEMESTERS
   // =========================================================
 
-  async function loadSemesters() {
+  const loadSemesters = useCallback(async () => {
     setMessage("");
 
     const {
@@ -216,126 +318,27 @@ const [timetableSaving, setTimetableSaving] =
 
     if (activeSemester) {
       await loadTimetable(activeSemester.id);
-
-      const {
-        data: activeCourseData,
-        error: activeCourseError,
-      } = await supabase
-        .from("courses")
-        .select(
-          "id, name, code, instructor, max_absences"
-        )
-        .eq("user_id", user.id)
-        .eq("semester_id", activeSemester.id)
-        .order("name");
-
-      if (activeCourseError) {
-        setMessage(
-          `Failed to load current semester courses: ${activeCourseError.message}`
-        );
-        setSelectedCourses([]);
-      } else {
-        setSelectedCourses(activeCourseData ?? []);
-      }
+      await loadActiveCourses(activeSemester.id, user.id);
     } else {
       setTimetableEntries([]);
       setTimetableCourses([]);
-      setSelectedCourses([]);
+      setActiveCourses([]);
     }
-  }
+  }, [supabase, loadTimetable, loadActiveCourses]);
 
-  // =========================================================
-  // LOAD TIMETABLE FOR SEMESTER
-  // =========================================================
+  useEffect(() => {
+    let cancelled = false;
 
-  async function loadTimetable(semesterId: string) {
-    setTimetableLoading(true);
-
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      setTimetableLoading(false);
-      return;
-    }
-
-    const { data, error } = await supabase
-      .from("timetable_entries")
-      .select(
-        `
-          id,
-          user_id,
-          semester_id,
-          course_id,
-          day_of_week,
-          start_time,
-          end_time,
-          venue,
-          notes,
-          created_at,
-          courses (
-            id,
-            name,
-            code,
-            instructor
-          )
-        `
-      )
-      .eq("user_id", user.id)
-      .eq("semester_id", semesterId)
-      .order("day_of_week")
-      .order("start_time");
-
-    if (error) {
-      setMessage(
-        `Failed to load timetable: ${error.message}`
-      );
-      setTimetableLoading(false);
-      return;
-    }
-
-    const entries: TimetableEntry[] = [];
-    const courses: TimetableCourse[] = [];
-
-    for (const item of data ?? []) {
-      const course = item.courses as
-        | TimetableCourse
-        | TimetableCourse[]
-        | null;
-
-      const normalizedCourse = Array.isArray(course)
-        ? course[0]
-        : course;
-
-      entries.push({
-        id: item.id,
-        user_id: item.user_id,
-        semester_id: item.semester_id,
-        course_id: item.course_id,
-        day_of_week: item.day_of_week,
-        start_time: item.start_time,
-        end_time: item.end_time,
-        venue: item.venue,
-        notes: item.notes,
-        created_at: item.created_at,
-      });
-
-      if (
-        normalizedCourse &&
-        !courses.some(
-          (existing) =>
-            existing.id === normalizedCourse.id
-        )
-      ) {
-        courses.push(normalizedCourse);
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadSemesters();
       }
-    }
+    });
 
-    setTimetableEntries(entries);
-    setTimetableCourses(courses);
-    setTimetableLoading(false);
-  }
+    return () => {
+      cancelled = true;
+    };
+  }, [loadSemesters]);
 
   // =========================================================
   // TIMETABLE CRUD
@@ -403,33 +406,28 @@ const [timetableSaving, setTimetableSaving] =
       return false;
     }
 
-    setTimetableSaving(true);
     setMessage("");
 
-    try {
-      for (const schedule of schedules) {
-        const success = await addTimetableEntry(
-          semester.id,
-          courseId,
-          schedule.day,
-          schedule.startTime,
-          schedule.endTime,
-          schedule.venue,
-          notes
-        );
-
-        if (!success) {
-          return false;
-        }
-      }
-
-      setMessage(
-        "Class added to timetable successfully."
+    for (const schedule of schedules) {
+      const success = await addTimetableEntry(
+        semester.id,
+        courseId,
+        schedule.day,
+        schedule.startTime,
+        schedule.endTime,
+        schedule.venue,
+        notes
       );
-      return true;
-    } finally {
-      setTimetableSaving(false);
+
+      if (!success) {
+        return false;
+      }
     }
+
+    setMessage(
+      "Class added to timetable successfully."
+    );
+    return true;
   }
 
   function getDayName(day: number) {
@@ -473,58 +471,53 @@ const [timetableSaving, setTimetableSaving] =
       return false;
     }
 
-    setTimetableSaving(true);
     setMessage("");
 
-    try {
-      if (editingTimetableEntry) {
-        const firstSchedule = schedules[0];
+    if (editingTimetableEntry) {
+      const firstSchedule = schedules[0];
 
-        const updated = await updateTimetableEntry(
-          editingTimetableEntry.id,
+      const updated = await updateTimetableEntry(
+        editingTimetableEntry.id,
+        semester.id,
+        courseId,
+        firstSchedule.day,
+        firstSchedule.startTime,
+        firstSchedule.endTime,
+        firstSchedule.venue,
+        notes
+      );
+
+      if (!updated) {
+        return false;
+      }
+
+      for (const schedule of schedules.slice(1)) {
+        const success = await addTimetableEntry(
           semester.id,
           courseId,
-          firstSchedule.day,
-          firstSchedule.startTime,
-          firstSchedule.endTime,
-          firstSchedule.venue,
+          schedule.day,
+          schedule.startTime,
+          schedule.endTime,
+          schedule.venue,
           notes
         );
 
-        if (!updated) {
+        if (!success) {
           return false;
         }
-
-        for (const schedule of schedules.slice(1)) {
-          const success = await addTimetableEntry(
-            semester.id,
-            courseId,
-            schedule.day,
-            schedule.startTime,
-            schedule.endTime,
-            schedule.venue,
-            notes
-          );
-
-          if (!success) {
-            return false;
-          }
-        }
-
-        setMessage(
-          "Timetable class updated successfully."
-        );
-        return true;
       }
 
-      return await handleAddTimetable(
-        courseId,
-        schedules,
-        notes
+      setMessage(
+        "Timetable class updated successfully."
       );
-    } finally {
-      setTimetableSaving(false);
+      return true;
     }
+
+    return await handleAddTimetable(
+      courseId,
+      schedules,
+      notes
+    );
   }
 
   async function handleDeleteTimetable(
@@ -549,22 +542,17 @@ const [timetableSaving, setTimetableSaving] =
       return;
     }
 
-    setTimetableSaving(true);
     setMessage("");
 
-    try {
-      const success = await deleteTimetableEntry(
-        entry.id,
-        semester.id
-      );
+    const success = await deleteTimetableEntry(
+      entry.id,
+      semester.id
+    );
 
-      if (success) {
-        setMessage(
-          "Timetable class deleted successfully."
-        );
-      }
-    } finally {
-      setTimetableSaving(false);
+    if (success) {
+      setMessage(
+        "Timetable class deleted successfully."
+      );
     }
   }
 
@@ -831,6 +819,11 @@ const [timetableSaving, setTimetableSaving] =
     };
 
     setSemester(null);
+    setTimetableEntries([]);
+    setTimetableCourses([]);
+    setActiveCourses([]);
+    setShowTimetableForm(false);
+    setEditingTimetableEntry(null);
 
     setSemesters((current) =>
       current.map((item) =>
@@ -976,6 +969,11 @@ const [timetableSaving, setTimetableSaving] =
     }
 
     setSemester(data);
+    setTimetableEntries([]);
+    setTimetableCourses([]);
+    setActiveCourses([]);
+    setShowTimetableForm(false);
+    setEditingTimetableEntry(null);
 
     setSemesters((current) => [
       data,
@@ -1216,15 +1214,28 @@ const [timetableSaving, setTimetableSaving] =
     );
 
     setSemester(activatedSemester);
+    setShowTimetableForm(false);
+    setEditingTimetableEntry(null);
+    setTimetableEntries([]);
+    setTimetableCourses([]);
+    setActiveCourses([]);
 
     setViewing(false);
     setSelectedSemester(null);
     setSelectedCourses([]);
     setSelectedAbsences([]);
 
-    setMessage(
-      `${activatedSemester.name} is now the active semester.`
+    await loadTimetable(activatedSemester.id);
+    const coursesLoaded = await loadActiveCourses(
+      activatedSemester.id,
+      user.id
     );
+
+    if (coursesLoaded) {
+      setMessage(
+        `${activatedSemester.name} is now the active semester.`
+      );
+    }
 
     setActivatingId(null);
   }
@@ -1891,7 +1902,6 @@ const [timetableSaving, setTimetableSaving] =
 
       const textX = x + 1.8;
       const rightX = x + width - 1.8;
-      const maxTextWidth = Math.max(width - 3.6, 8);
 
       /*
        * PDF timetable cards intentionally show only the three most
@@ -2457,7 +2467,8 @@ const [timetableSaving, setTimetableSaving] =
 
                   {showTimetableForm && (
                     <TimetableForm
-                      courses={selectedCourses}
+                      key={editingTimetableEntry?.id ?? "new"}
+                      courses={activeCourses}
                       initialEntry={editingTimetableEntry}
                       onSubmit={handleTimetableSubmit}
                       onCancel={handleCancelTimetableForm}

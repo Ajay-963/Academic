@@ -2,7 +2,7 @@
 
 import AcademicLogo from "@/app/components/AcademicLogo";
 import { createClient } from "@/lib/supabase/client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Profile = {
   full_name: string | null;
@@ -25,7 +25,7 @@ type Course = {
 };
 
 export default function ProfilePage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [profile, setProfile] = useState<Profile | null>(null);
   const [userEmail, setUserEmail] = useState("");
@@ -45,11 +45,7 @@ export default function ProfilePage() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    loadProfile();
-  }, []);
-
-  async function loadProfile() {
+  const loadProfile = useCallback(async () => {
     setLoading(true);
     setMessage("");
     setError("");
@@ -131,7 +127,21 @@ export default function ProfilePage() {
     }
 
     setLoading(false);
-  }
+  }, [supabase]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadProfile();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadProfile]);
 
   async function handleSaveProfile() {
     const trimmedName = fullName.trim();

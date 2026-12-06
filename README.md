@@ -12,7 +12,7 @@
 
 ## 📌 Overview
 
-Academic is a full-stack student academic management application built with **Next.js 15**, **React 19**, and **Supabase**.
+Academic is a full-stack student academic management application built with **Next.js 16**, **React 19**, and **Supabase**.
 
 The core idea is simple:
 
@@ -49,30 +49,25 @@ The application is designed around a **maximum allowed absences** model. It does
 
 The Dashboard provides a high-level view of the active semester.
 
-**Summary Statistics:**
+**Semester Health & Overview:**
 
-| Card               | Data                                                   |
-| ------------------ | ------------------------------------------------------ |
-| Total Courses      | Number of courses in the active semester               |
-| Total Absences     | Sum of all absences across courses                     |
-| Absences Remaining | Sum of remaining allowances                            |
-| Semester Health    | Overall status (Excellent / Good / Warning / Critical) |
+- **Current Semester** — active semester name, start/end dates, and quick link to manage semesters
+- **Today's Classes** — shows classes scheduled for today from your timetable, with course name, code, time, venue, instructor, notes, and live status (`Upcoming`, `Ongoing`, `Completed`)
+- **Semester Health** — overall status (`Good`, `Be Careful`, `Attention Needed`) and counts of courses in each health tier
 
 **Semester Health Indicators:**
 
-| Status      | Meaning                        |
-| ----------- | ------------------------------ |
-| 🟢 Safe     | More than 2 absences remaining |
-| 🟡 Warning  | 1–2 absences remaining         |
-| 🔴 Critical | 0 absences remaining           |
+| Status            | Meaning                        |
+| ----------------- | ------------------------------ |
+| 🟢 Safe           | More than 2 absences remaining |
+| 🟡 Getting Close  | 1–2 absences remaining         |
+| 🔴 Limit Reached  | 0 absences remaining           |
 
-**Course Attendance Overview** — each course displays a progress bar, absences used vs. allowed, remaining count, and status badge.
+**Attendance Overview** — each course displays a progress bar, absences used vs. allowed, remaining count, and status badge.
 
-**Recovery Recommendations** — context-aware advice based on your semester health.
+**Recovery Recommendations** — context-aware advice based on your course absence limits.
 
-**Today's Classes** — shows classes scheduled for today from your timetable, with course name, time, room, and instructor.
-
-**Recent Absences** — expandable section showing the last 5 absence records.
+**Recent Absences** — expandable section showing the last 5 absence records for the active semester.
 
 ---
 
@@ -85,13 +80,13 @@ Users can manage their academic semesters from a dedicated page.
 - Semester name, start date, end date
 - Active status badge
 - Edit and End/Deactivate actions
+- Weekly timetable management and PDF export
 
 **Previous semesters** are preserved (not deleted) and support:
 
 - Historical view with course count, total absences, and allowed absences
 - Per-course absence breakdown
 - Reactivation
-- Permanent deletion
 
 Only one semester can be active at a time.
 
@@ -144,44 +139,40 @@ Build and manage a weekly class timetable for the active semester.
 
 **Timetable Grid:**
 
-- Weekly calendar view (Monday–Sunday)
-- Color-coded course blocks
-- Shows course name, code, time, room, and instructor
-- Click to add or edit entries
+- Weekly calendar view (Monday–Saturday, expanding automatically if classes fall outside 8:00 AM–6:00 PM)
+- Side-by-side layout for overlapping classes
+- Shows course name, code, time, venue, and notes
+- Click any entry to view full details (including instructor) or edit/delete it
 
 **Timetable Entry Form:**
 
 - Course selection
-- Day of the week
-- Start and end time
-- Room/location
-- Instructor (auto-populated from course)
+- Single or multiple days of the week
+- Independent start/end time and venue per day (plus one-click "Copy first time to all")
+- Optional notes
 
 **PDF Export:**
 
-- Download your timetable as a formatted PDF
-- Table layout with days as columns and time slots as rows
-- Color-coded to match the grid
+- Download your timetable as a formatted landscape A4 PDF
+- Color-coded visual weekly grid with days as columns and proportional time blocks
+- Automatically expands the time range when classes start earlier or end later
 
 ---
 
 ### 👤 Profile
 
-- View account information (email, join date, last sign-in)
-- Academic statistics: total semesters, courses, absences
-- Semester history with per-semester breakdown
-- Change password
-- Sign out
+- View and update your full name, academic program, and department
+- View your account email, active semester, active courses list, member-since date, and account ID
 
 ---
 
 ### ⚙️ Settings
 
-- **Appearance**: Light/Dark mode toggle with persistent preference
-- **Absence Reasons**: Manage saved reasons (add, edit, delete)
-- **Account**: Change password, view email
-- **Data Management**: Export data, delete account
-- **About**: App version and information
+- **Account**: Quick link to Profile and read-only email info
+- **Security**: Change password (with current password verification)
+- **Notifications**: Local notification preference toggles (`Attendance alerts`, `Class reminders`, `Academic updates`) saved per browser
+- **Academic**: Quick links to manage semesters and courses
+- **Sign out**: End the current session on this device
 
 ---
 
@@ -239,7 +230,7 @@ RLS policies enforce SELECT, INSERT, UPDATE, and DELETE isolation per user.
 Browser
    │
    ▼
-Next.js 15 Application
+Next.js 16 Application
    │
    ├── Authentication
    │       │
@@ -325,7 +316,8 @@ Academic/
 │
 ├── supabase/
 │   └── migrations/
-│       └── 0001_initial_schema.sql
+│       ├── 0001_initial_schema.sql
+│       └── 0002_profile_fields_and_timetable.sql
 │
 ├── public/
 │
@@ -343,7 +335,7 @@ Academic/
 
 ### Frontend
 
-- **Next.js 15** (App Router)
+- **Next.js 16** (App Router + Proxy)
 - **React 19**
 - **TypeScript 5**
 - **Tailwind CSS 4**
@@ -356,7 +348,7 @@ Academic/
 
 ### PDF Export
 
-- **jsPDF** + **jspdf-autotable**
+- **jsPDF**
 
 ### Deployment
 
@@ -398,14 +390,14 @@ Absence Reasons
 
 ### Database Tables
 
-| Table             | Key Fields                                  | Notes                              |
-| ----------------- | ------------------------------------------- | ---------------------------------- |
-| `profiles`        | id, email, full_name                        | Auto-created on signup via trigger |
-| `semesters`       | name, start_date, end_date, is_active       | Only one active at a time          |
-| `courses`         | name, code, instructor, max_absences        | Belongs to a semester              |
-| `absences`        | date, reason, note                          | Belongs to a course                |
-| `absence_reasons` | reason                                      | User's reusable reasons            |
-| `timetable`       | day, start_time, end_time, room, instructor | Weekly schedule entries            |
+| Table               | Key Fields                                                 | Notes                                    |
+| ------------------- | ---------------------------------------------------------- | ---------------------------------------- |
+| `profiles`          | id, full_name, program, department                         | Auto-created on signup via trigger       |
+| `semesters`         | name, start_date, end_date, is_active                      | Only one active at a time                |
+| `courses`           | name, code, instructor, max_absences                       | Belongs to a semester                    |
+| `absences`          | course_id, reason_id, date, note                           | Belongs to a course; unique per day      |
+| `absence_reasons`   | name                                                       | User's reusable reasons                  |
+| `timetable_entries` | course_id, day_of_week, start_time, end_time, venue, notes | Weekly schedule entries for a semester   |
 
 All tables use UUIDs, have RLS policies, and cascade deletes where appropriate.
 
@@ -435,7 +427,7 @@ Overall semester health is derived from the worst-performing course.
 
 ### Prerequisites
 
-- **Node.js** (v18+)
+- **Node.js** (v20.9+)
 - **npm**
 - **Git**
 - A **Supabase** project
@@ -465,7 +457,7 @@ Create a `.env.local` file in the project root:
 
 ```env
 NEXT_PUBLIC_SUPABASE_URL=your_supabase_project_url
-NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your_supabase_publishable_key
 ```
 
 > [!CAUTION]
@@ -476,7 +468,7 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
 
 ### 4. Set up the database
 
-Run the migration file located at `supabase/migrations/0001_initial_schema.sql` in your Supabase SQL editor to create all tables, RLS policies, triggers, and indexes.
+Run the migration files located in `supabase/migrations/` in order (`0001_initial_schema.sql`, then `0002_profile_fields_and_timetable.sql`) in your Supabase SQL editor to create all tables, RLS policies, triggers, and indexes.
 
 ---
 

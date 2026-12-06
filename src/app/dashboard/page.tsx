@@ -1,6 +1,6 @@
  "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import TodaysClasses from "./TodaysClasses";
 
@@ -35,7 +35,7 @@ type CourseStatus = {
 };
 
 export default function DashboardPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [semester, setSemester] =
     useState<Semester | null>(null);
@@ -58,15 +58,11 @@ export default function DashboardPage() {
   const [showRecentAbsences, setShowRecentAbsences] =
     useState(false);
 
-  useEffect(() => {
-    loadDashboard();
-  }, []);
-
   // =========================================================
   // LOAD DASHBOARD
   // =========================================================
 
-  async function loadDashboard() {
+  const loadDashboard = useCallback(async () => {
     setLoading(true);
     setMessage("");
 
@@ -245,7 +241,21 @@ export default function DashboardPage() {
     setAbsences(currentAbsences);
 
     setLoading(false);
-  }
+  }, [supabase]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadDashboard();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDashboard]);
 
   // =========================================================
   // COURSE HELPERS

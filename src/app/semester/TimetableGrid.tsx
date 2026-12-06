@@ -29,16 +29,10 @@ const DAYS = [
   { value: 6, label: "Saturday", short: "Sat" },
 ];
 
-const DAY_START_MINUTES = 8 * 60;
-const DAY_END_MINUTES = 18 * 60;
-const TOTAL_MINUTES =
-  DAY_END_MINUTES - DAY_START_MINUTES;
+const DEFAULT_START_MINUTES = 8 * 60;
+const DEFAULT_END_MINUTES = 18 * 60;
 
 const HALF_HOUR_HEIGHT = 64;
-
-const TOTAL_HEIGHT =
-  (TOTAL_MINUTES / 30) *
-  HALF_HOUR_HEIGHT;
 
 const TIME_COLUMN_WIDTH = 88;
 const DAY_COLUMN_MIN_WIDTH = 158;
@@ -50,6 +44,51 @@ function timeToMinutes(time: string) {
     .map(Number);
 
   return hours * 60 + minutes;
+}
+
+function minutesToTimeString(minutes: number) {
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+
+  return `${String(hours).padStart(2, "0")}:${String(
+    mins
+  ).padStart(2, "0")}:00`;
+}
+
+function getVisibleTimeRange(entries: TimetableEntry[]) {
+  let startMinutes = DEFAULT_START_MINUTES;
+  let endMinutes = DEFAULT_END_MINUTES;
+
+  for (const entry of entries) {
+    const start = timeToMinutes(entry.start_time);
+    const end = timeToMinutes(entry.end_time);
+
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      end <= start
+    ) {
+      continue;
+    }
+
+    startMinutes = Math.min(
+      startMinutes,
+      Math.floor(start / 60) * 60
+    );
+    endMinutes = Math.max(
+      endMinutes,
+      Math.ceil(end / 60) * 60
+    );
+  }
+
+  return {
+    startMinutes,
+    endMinutes,
+    totalMinutes: Math.max(
+      endMinutes - startMinutes,
+      60
+    ),
+  };
 }
 
 function formatTime(time: string) {
@@ -93,7 +132,12 @@ function getDayLabel(day: number) {
   );
 }
 
-function getEntryStyle(entry: TimetableEntry) {
+function getEntryStyle(
+  entry: TimetableEntry,
+  dayStartMinutes: number,
+  dayEndMinutes: number,
+  totalMinutes: number
+) {
   const start = timeToMinutes(
     entry.start_time
   );
@@ -104,22 +148,22 @@ function getEntryStyle(entry: TimetableEntry) {
 
   const clampedStart = Math.max(
     start,
-    DAY_START_MINUTES
+    dayStartMinutes
   );
 
   const clampedEnd = Math.min(
     Math.max(end, clampedStart + 15),
-    DAY_END_MINUTES
+    dayEndMinutes
   );
 
   const top =
-    ((clampedStart - DAY_START_MINUTES) /
-      TOTAL_MINUTES) *
+    ((clampedStart - dayStartMinutes) /
+      totalMinutes) *
     100;
 
   const height =
     ((clampedEnd - clampedStart) /
-      TOTAL_MINUTES) *
+      totalMinutes) *
     100;
 
   return {
@@ -374,6 +418,16 @@ export default function TimetableGrid({
     );
   }
 
+  const {
+    startMinutes,
+    endMinutes,
+    totalMinutes,
+  } = getVisibleTimeRange(entries);
+
+  const totalHeight =
+    (totalMinutes / 30) *
+    HALF_HOUR_HEIGHT;
+
   return (
     <>
       <div className="mt-6 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
@@ -448,43 +502,31 @@ export default function TimetableGrid({
               <div
                 className="relative border-r border-slate-200 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-900"
                 style={{
-                  height: `${TOTAL_HEIGHT}px`,
+                  height: `${totalHeight}px`,
                 }}
               >
                 {Array.from(
                   {
                     length:
-                      (DAY_END_MINUTES -
-                        DAY_START_MINUTES) /
-                        60 +
+                      totalMinutes / 60 +
                       1,
                   },
                   (_, index) => {
                     const minutes =
-                      DAY_START_MINUTES +
+                      startMinutes +
                       index * 60;
 
                     const top =
                       ((minutes -
-                        DAY_START_MINUTES) /
-                        TOTAL_MINUTES) *
+                        startMinutes) /
+                        totalMinutes) *
                       100;
 
                     const label =
                       formatTime(
-                        `${String(
-                          Math.floor(
-                            minutes / 60
-                          )
-                        ).padStart(
-                          2,
-                          "0"
-                        )}:${String(
-                          minutes % 60
-                        ).padStart(
-                          2,
-                          "0"
-                        )}:00`
+                        minutesToTimeString(
+                          minutes
+                        )
                       );
 
                     return (
@@ -522,21 +564,21 @@ export default function TimetableGrid({
                     key={day.value}
                     className="relative border-r border-slate-200 last:border-r-0 dark:border-slate-700"
                     style={{
-                      height: `${TOTAL_HEIGHT}px`,
+                      height: `${totalHeight}px`,
                     }}
                   >
                     {/* 30-MINUTE GRID */}
                     {Array.from(
                       {
                         length:
-                          TOTAL_MINUTES /
+                          totalMinutes /
                             30 +
                           1,
                       },
                       (_, index) => {
                         const top =
                           (index /
-                            (TOTAL_MINUTES /
+                            (totalMinutes /
                               30)) *
                           100;
 
@@ -591,7 +633,10 @@ export default function TimetableGrid({
                             className="absolute overflow-hidden rounded-xl border border-slate-300 bg-slate-100 p-2.5 text-left shadow-sm transition duration-150 hover:z-20 hover:-translate-y-px hover:border-slate-400 hover:shadow-md focus:z-20 focus:outline-none focus:ring-2 focus:ring-slate-400 dark:border-slate-600 dark:bg-slate-800 dark:hover:border-slate-500 dark:focus:ring-slate-500"
                             style={{
                               ...getEntryStyle(
-                                entry
+                                entry,
+                                startMinutes,
+                                endMinutes,
+                                totalMinutes
                               ),
                               left: `calc(${left}% + 4px)`,
                               width: `calc(${width}% - 8px)`,
@@ -653,7 +698,14 @@ export default function TimetableGrid({
           </p>
 
           <p className="hidden text-xs font-medium text-slate-400 sm:block dark:text-slate-500">
-            8:00 AM – 6:00 PM
+            {formatTimeRange(
+              minutesToTimeString(
+                startMinutes
+              ),
+              minutesToTimeString(
+                endMinutes
+              )
+            )}
           </p>
         </div>
       </div>

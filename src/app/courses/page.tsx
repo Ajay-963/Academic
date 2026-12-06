@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 
 type Course = {
@@ -23,7 +23,7 @@ type Absence = {
 };
 
 export default function CoursesPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [semester, setSemester] =
     useState<Semester | null>(null);
@@ -44,150 +44,167 @@ export default function CoursesPage() {
   const [loading, setLoading] =
     useState(false);
 
+  const [initialLoading, setInitialLoading] =
+    useState(true);
+
   const [editingId, setEditingId] =
     useState<string | null>(null);
 
   const [deletingId, setDeletingId] =
     useState<string | null>(null);
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
   // =========================================================
   // LOAD DATA
   // =========================================================
 
-  async function loadData() {
+  const loadData = useCallback(async () => {
     setMessage("");
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      setMessage("You are not logged in.");
-      return;
-    }
-
-    // -------------------------------------------------------
-    // 1. GET ACTIVE SEMESTER
-    // -------------------------------------------------------
-
-    const {
-      data: semesterData,
-      error: semesterError,
-    } = await supabase
-      .from("semesters")
-      .select("id, name")
-      .eq("user_id", user.id)
-      .eq("is_active", true)
-      .maybeSingle();
-
-    if (semesterError) {
-      setMessage(semesterError.message);
-      return;
-    }
-
-    // -------------------------------------------------------
-    // 2. NO ACTIVE SEMESTER
-    // -------------------------------------------------------
-
-    if (!semesterData) {
-      setSemester(null);
-      setCourses([]);
-
-      setMessage(
-        "Please create or activate a semester first."
-      );
-
-      return;
-    }
-
-    setSemester(semesterData);
-
-    // -------------------------------------------------------
-    // 3. GET COURSES FOR ACTIVE SEMESTER ONLY
-    // -------------------------------------------------------
-
-    const {
-      data: courseData,
-      error: courseError,
-    } = await supabase
-      .from("courses")
-      .select(
-        "id, name, code, instructor, max_absences"
-      )
-      .eq("user_id", user.id)
-      .eq(
-        "semester_id",
-        semesterData.id
-      )
-      .order("name");
-
-    if (courseError) {
-      setMessage(courseError.message);
-      return;
-    }
-
-    const coursesList =
-      courseData ?? [];
-
-    // -------------------------------------------------------
-    // 4. GET ABSENCES FOR ACTIVE SEMESTER COURSES ONLY
-    // -------------------------------------------------------
-
-    let absences: Absence[] = [];
-
-    if (coursesList.length > 0) {
-      const courseIds =
-        coursesList.map(
-          (course) => course.id
-        );
-
+    try {
       const {
-        data: absenceData,
-        error: absenceError,
-      } = await supabase
-        .from("absences")
-        .select("id, course_id")
-        .eq("user_id", user.id)
-        .in("course_id", courseIds);
+        data: { user },
+      } = await supabase.auth.getUser();
 
-      if (absenceError) {
-        setMessage(absenceError.message);
+      if (!user) {
+        setMessage("You are not logged in.");
         return;
       }
 
-      absences =
-        absenceData ?? [];
+      // -------------------------------------------------------
+      // 1. GET ACTIVE SEMESTER
+      // -------------------------------------------------------
+
+      const {
+        data: semesterData,
+        error: semesterError,
+      } = await supabase
+        .from("semesters")
+        .select("id, name")
+        .eq("user_id", user.id)
+        .eq("is_active", true)
+        .maybeSingle();
+
+      if (semesterError) {
+        setMessage(semesterError.message);
+        return;
+      }
+
+      // -------------------------------------------------------
+      // 2. NO ACTIVE SEMESTER
+      // -------------------------------------------------------
+
+      if (!semesterData) {
+        setSemester(null);
+        setCourses([]);
+
+        setMessage(
+          "Please create or activate a semester first."
+        );
+
+        return;
+      }
+
+      setSemester(semesterData);
+
+      // -------------------------------------------------------
+      // 3. GET COURSES FOR ACTIVE SEMESTER ONLY
+      // -------------------------------------------------------
+
+      const {
+        data: courseData,
+        error: courseError,
+      } = await supabase
+        .from("courses")
+        .select(
+          "id, name, code, instructor, max_absences"
+        )
+        .eq("user_id", user.id)
+        .eq(
+          "semester_id",
+          semesterData.id
+        )
+        .order("name");
+
+      if (courseError) {
+        setMessage(courseError.message);
+        return;
+      }
+
+      const coursesList =
+        courseData ?? [];
+
+      // -------------------------------------------------------
+      // 4. GET ABSENCES FOR ACTIVE SEMESTER COURSES ONLY
+      // -------------------------------------------------------
+
+      let absences: Absence[] = [];
+
+      if (coursesList.length > 0) {
+        const courseIds =
+          coursesList.map(
+            (course) => course.id
+          );
+
+        const {
+          data: absenceData,
+          error: absenceError,
+        } = await supabase
+          .from("absences")
+          .select("id, course_id")
+          .eq("user_id", user.id)
+          .in("course_id", courseIds);
+
+        if (absenceError) {
+          setMessage(absenceError.message);
+          return;
+        }
+
+        absences =
+          absenceData ?? [];
+      }
+
+      // -------------------------------------------------------
+      // 5. COUNT ABSENCES FOR EACH COURSE
+      // -------------------------------------------------------
+
+      const coursesWithCounts:
+        Course[] =
+        coursesList.map((course) => {
+          const absenceCount =
+            absences.filter(
+              (absence) =>
+                absence.course_id ===
+                course.id
+            ).length;
+
+          return {
+            ...course,
+            absence_count:
+              absenceCount,
+          };
+        });
+
+      setCourses(
+        coursesWithCounts
+      );
+    } finally {
+      setInitialLoading(false);
     }
+  }, [supabase]);
 
-    // -------------------------------------------------------
-    // 5. COUNT ABSENCES FOR EACH COURSE
-    // -------------------------------------------------------
+  useEffect(() => {
+    let cancelled = false;
 
-    const coursesWithCounts:
-      Course[] =
-      coursesList.map((course) => {
-        const absenceCount =
-          absences.filter(
-            (absence) =>
-              absence.course_id ===
-              course.id
-          ).length;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadData();
+      }
+    });
 
-        return {
-          ...course,
-          absence_count:
-            absenceCount,
-        };
-      });
-
-    setCourses(
-      coursesWithCounts
-    );
-  }
+    return () => {
+      cancelled = true;
+    };
+  }, [loadData]);
 
   // =========================================================
   // RESET FORM
@@ -453,9 +470,16 @@ export default function CoursesPage() {
   async function handleDelete(
     course: Course
   ) {
+    if (course.absence_count > 0) {
+      setMessage(
+        `Cannot delete "${course.name}" because it has ${course.absence_count} recorded absence(s). Edit the course instead, or remove its absence records first.`
+      );
+      return;
+    }
+
     const confirmed =
       window.confirm(
-        `Are you sure you want to delete "${course.name}"?\n\nThis course has ${course.absence_count} recorded absence(s).`
+        `Are you sure you want to delete "${course.name}"?`
       );
 
     if (!confirmed) {
@@ -589,6 +613,18 @@ export default function CoursesPage() {
   // =========================================================
   // PAGE
   // =========================================================
+
+  if (initialLoading) {
+    return (
+      <main className="min-h-screen bg-slate-50 px-6 py-10 dark:bg-slate-950">
+        <div className="mx-auto w-full max-w-5xl">
+          <p className="text-slate-500 dark:text-slate-400">
+            Loading courses...
+          </p>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen bg-slate-50 px-6 py-10 dark:bg-slate-950">

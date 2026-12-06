@@ -1,6 +1,6 @@
  "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import type { TimetableEntry } from "./timetable-types";
 
@@ -84,21 +84,12 @@ export default function TimetableForm({
   );
 
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState("");
 
   const selectedDays = useMemo(
     () => schedules.map((schedule) => schedule.day),
     [schedules]
   );
-
-  useEffect(() => {
-    setCourseId(initialEntry?.course_id ?? "");
-
-    setSchedules(
-      getInitialSchedule(initialEntry)
-    );
-
-    setNotes(initialEntry?.notes ?? "");
-  }, [initialEntry]);
 
   function addDay(day: number) {
     setSchedules((current) => [
@@ -121,6 +112,7 @@ export default function TimetableForm({
   }
 
   function toggleDay(day: number) {
+    setFormError("");
     if (selectedDays.includes(day)) {
       removeDay(day);
     } else {
@@ -133,6 +125,7 @@ export default function TimetableForm({
     field: "startTime" | "endTime" | "venue",
     value: string
   ) {
+    setFormError("");
     setSchedules((current) =>
       current.map((schedule) =>
         schedule.day === day
@@ -150,6 +143,7 @@ export default function TimetableForm({
       return;
     }
 
+    setFormError("");
     const first = schedules[0];
 
     setSchedules((current) =>
@@ -165,20 +159,30 @@ export default function TimetableForm({
     event: React.FormEvent<HTMLFormElement>
   ) {
     event.preventDefault();
+    setFormError("");
 
     if (!courseId) {
+      setFormError("Please select a course.");
       return;
     }
 
     if (schedules.length === 0) {
+      setFormError("Please select at least one day.");
       return;
     }
 
     for (const schedule of schedules) {
+      const dayLabel =
+        DAYS.find((item) => item.value === schedule.day)
+          ?.label ?? "the selected day";
+
       if (
         !schedule.startTime ||
         !schedule.endTime
       ) {
+        setFormError(
+          `Please enter start and end times for ${dayLabel}.`
+        );
         return;
       }
 
@@ -186,6 +190,9 @@ export default function TimetableForm({
         schedule.endTime <=
         schedule.startTime
       ) {
+        setFormError(
+          `End time must be later than start time for ${dayLabel}.`
+        );
         return;
       }
     }
@@ -245,9 +252,10 @@ export default function TimetableForm({
           <select
             id="timetable-course"
             value={courseId}
-            onChange={(event) =>
-              setCourseId(event.target.value)
-            }
+            onChange={(event) => {
+              setCourseId(event.target.value);
+              setFormError("");
+            }}
             required
             className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           >
@@ -468,6 +476,15 @@ export default function TimetableForm({
             className="w-full resize-none rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none placeholder:text-slate-400 focus:border-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           />
         </div>
+
+        {formError && (
+          <p
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"
+          >
+            {formError}
+          </p>
+        )}
 
         {/* ACTIONS */}
         <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">

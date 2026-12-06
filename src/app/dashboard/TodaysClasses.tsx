@@ -88,20 +88,6 @@ function getStatus(
   return "upcoming";
 }
 
-function getStatusLabel(
-  status: ClassStatus
-) {
-  if (status === "ongoing") {
-    return "Ongoing";
-  }
-
-  if (status === "completed") {
-    return "Completed";
-  }
-
-  return "Upcoming";
-}
-
 export default function TodaysClasses({
   entries,
   courses,

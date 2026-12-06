@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 
 type Semester = {
@@ -40,7 +40,7 @@ type DisplayAbsence = {
 };
 
 export default function AbsencesPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [semester, setSemester] =
     useState<Semester | null>(null);
@@ -90,17 +90,15 @@ export default function AbsencesPage() {
   const [editingId, setEditingId] =
     useState<string | null>(null);
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
   // =========================================================
   // LOAD DATA
   // =========================================================
 
-  async function loadData() {
+  const loadData = useCallback(async (preserveMessage = false) => {
     setLoading(true);
-    setMessage("");
+    if (!preserveMessage) {
+      setMessage("");
+    }
 
     const {
       data: { user },
@@ -292,7 +290,21 @@ export default function AbsencesPage() {
     setAbsences(displayAbsences);
 
     setLoading(false);
-  }
+  }, [supabase]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadData();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadData]);
 
   // =========================================================
   // GET SELECTED COURSE
@@ -310,12 +322,14 @@ export default function AbsencesPage() {
   // =========================================================
 
   function getAbsenceCountByCourse(
-    courseIdToCheck: string
+    courseIdToCheck: string,
+    excludeAbsenceId?: string | null
   ) {
     return absences.filter(
       (absence) =>
         absence.courseId ===
-        courseIdToCheck
+          courseIdToCheck &&
+        absence.id !== excludeAbsenceId
     ).length;
   }
 
@@ -325,7 +339,8 @@ export default function AbsencesPage() {
   const selectedCourseAbsences =
     selectedCourse
       ? getAbsenceCountByCourse(
-          selectedCourse.id
+          selectedCourse.id,
+          editingId
         )
       : 0;
 
@@ -576,7 +591,7 @@ export default function AbsencesPage() {
       "Absence recorded successfully!"
     );
 
-    await loadData();
+    await loadData(true);
 
     setSaving(false);
   }
@@ -795,13 +810,13 @@ export default function AbsencesPage() {
       return;
     }
 
+    resetForm();
+
     setMessage(
       "Absence updated successfully!"
     );
 
-    resetForm();
-
-    await loadData();
+    await loadData(true);
 
     setSaving(false);
   }
@@ -1072,20 +1087,11 @@ export default function AbsencesPage() {
 
                     {courses.map(
                       (course) => {
-                        const count =
-                          getAbsenceCountByCourse(
-                            course.id
-                          );
-
                         const adjustedCount =
-                          editingId &&
-                          course.id ===
-                            courseId
-                            ? Math.max(
-                                count - 1,
-                                0
-                              )
-                            : count;
+                          getAbsenceCountByCourse(
+                            course.id,
+                            editingId
+                          );
 
                         const remaining =
                           Math.max(
@@ -1139,44 +1145,14 @@ export default function AbsencesPage() {
                       <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
                         Absences taken:{" "}
                         <strong className="text-slate-900 dark:text-slate-100">
-                          {editingId
-                            ? Math.max(
-                                selectedCourseAbsences -
-                                  (selectedCourse.id ===
-                                  absences.find(
-                                    (
-                                      absence
-                                    ) =>
-                                      absence.id ===
-                                      editingId
-                                  )?.courseId
-                                    ? 1
-                                    : 0),
-                                0
-                              )
-                            : selectedCourseAbsences}
+                          {selectedCourseAbsences}
                         </strong>
                       </p>
 
                       <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
                         Remaining:{" "}
                         <strong className="text-slate-900 dark:text-slate-100">
-                          {editingId &&
-                          selectedCourse.id ===
-                            absences.find(
-                              (
-                                absence
-                              ) =>
-                                absence.id ===
-                                editingId
-                            )?.courseId
-                            ? selectedCourse.max_absences -
-                              Math.max(
-                                selectedCourseAbsences -
-                                  1,
-                                0
-                              )
-                            : selectedCourseRemaining}
+                          {selectedCourseRemaining}
                         </strong>
                       </p>
 
