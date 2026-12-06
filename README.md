@@ -564,13 +564,6 @@ A timetable gives students a complete view of their weekly schedule alongside ab
 - Data export enhancements
 - Semester statistics
 
-### v2.0
-- Progressive Web App (PWA)
-- Installable mobile experience
-- Push notifications/reminders
-- Advanced recovery planning
-- Advanced analytics
-
 ---
 
 ## 🎯 Project Goal
