@@ -1,3 +1,5 @@
+import Link from "next/link";
+
 type AcademicLogoProps = {
   showName?: boolean;
   size?: "sm" | "md" | "lg";
@@ -6,15 +8,15 @@ type AcademicLogoProps = {
 
 const sizes = {
   sm: {
-    icon: "h-8 w-8",
+    icon: "h-8 w-8 rounded-lg",
     text: "text-base",
   },
   md: {
-    icon: "h-9 w-9",
-    text: "text-lg",
+    icon: "h-8 w-8 rounded-lg sm:h-9 sm:w-9 sm:rounded-xl",
+    text: "text-base sm:text-lg",
   },
   lg: {
-    icon: "h-12 w-12",
+    icon: "h-11 w-11 rounded-xl",
     text: "text-2xl",
   },
 };
@@ -25,15 +27,15 @@ export default function AcademicLogo({
   href,
 }: AcademicLogoProps) {
   const content = (
-    <span className="inline-flex items-center gap-2.5">
+    <span className="inline-flex shrink-0 items-center gap-2 sm:gap-2.5">
       <span
-        className={`${sizes[size].icon} flex shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white shadow-sm dark:bg-white dark:text-slate-900`}
+        className={`${sizes[size].icon} flex shrink-0 items-center justify-center bg-brand text-brand-foreground shadow-xs`}
         aria-hidden="true"
       >
         <svg
           viewBox="0 0 24 24"
           fill="none"
-          className="h-[58%] w-[58%]"
+          className="h-[56%] w-[56%]"
         >
           <path
             d="M4 7.5 12 4l8 3.5L12 11 4 7.5Z"
@@ -57,7 +59,7 @@ export default function AcademicLogo({
 
       {showName && (
         <span
-          className={`${sizes[size].text} font-semibold tracking-tight text-slate-950 dark:text-white`}
+          className={`${sizes[size].text} font-semibold tracking-tight text-foreground`}
         >
           Academic
         </span>
@@ -67,13 +69,13 @@ export default function AcademicLogo({
 
   if (href) {
     return (
-      <a
+      <Link
         href={href}
         aria-label="Academic home"
-        className="inline-flex rounded-lg outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 dark:focus-visible:ring-slate-500 dark:focus-visible:ring-offset-slate-950"
+        className="inline-flex rounded-xl transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         {content}
-      </a>
+      </Link>
     );
   }
 

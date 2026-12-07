@@ -1,7 +1,27 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import AlertBanner, {
+  type AlertBannerVariant,
+} from "@/app/components/ui/AlertBanner";
+import { Card, CardHeader, CardTitle } from "@/app/components/ui/Card";
+import ConfirmDialog from "@/app/components/ui/ConfirmDialog";
+import {
+  ArrowRightIcon,
+  BookOpenIcon,
+  CalendarIcon,
+  ChevronDownIcon,
+  ClipboardCheckIcon,
+  PencilIcon,
+  PlusIcon,
+  TrashIcon,
+} from "@/app/components/ui/Icons";
+import PageContainer from "@/app/components/ui/PageContainer";
+import PageHeader from "@/app/components/ui/PageHeader";
+import { CoursesSkeleton } from "@/app/components/ui/Skeletons";
+import StatusBadge from "@/app/components/ui/StatusBadge";
 import { createClient } from "@/lib/supabase/client";
+import Link from "next/link";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 type Course = {
   id: string;
@@ -22,36 +42,54 @@ type Absence = {
   course_id: string;
 };
 
+function sortCoursesByName(list: Course[]): Course[] {
+  return [...list].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function classifyCourseDbError(
+  err: { code?: string; message?: string },
+  courseCode: string,
+  semesterName: string
+): string {
+  const code = (err.code ?? "").toUpperCase();
+  const msg = err.message ?? "";
+  const msgLower = msg.toLowerCase();
+
+  if (code === "23505" || msgLower.includes("courses_code_unique_per_semester")) {
+    return `A course with code "${courseCode}" already exists in ${semesterName}. Please use a different course code.`;
+  }
+
+  return msg || "Unable to save course right now. Please try again.";
+}
+
 export default function CoursesPage() {
   const supabase = useMemo(() => createClient(), []);
 
-  const [semester, setSemester] =
-    useState<Semester | null>(null);
-
-  const [courses, setCourses] =
-    useState<Course[]>([]);
+  const [semester, setSemester] = useState<Semester | null>(null);
+  const [courses, setCourses] = useState<Course[]>([]);
 
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
-  const [instructor, setInstructor] =
-    useState("");
-  const [maxAbsences, setMaxAbsences] =
-    useState("0");
+  const [instructor, setInstructor] = useState("");
+  const [maxAbsences, setMaxAbsences] = useState("0");
 
-  const [message, setMessage] =
-    useState("");
+  const [message, setMessage] = useState("");
+  const [messageVariant, setMessageVariant] =
+    useState<AlertBannerVariant>("info");
 
-  const [loading, setLoading] =
-    useState(false);
+  const [loading, setLoading] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
 
-  const [initialLoading, setInitialLoading] =
-    useState(true);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [courseToDelete, setCourseToDelete] = useState<Course | null>(null);
+  const [showCourses, setShowCourses] = useState(false);
+  const coursesRegionId = useId();
 
-  const [editingId, setEditingId] =
-    useState<string | null>(null);
-
-  const [deletingId, setDeletingId] =
-    useState<string | null>(null);
+  function showMessage(text: string, variant: AlertBannerVariant) {
+    setMessageVariant(variant);
+    setMessage(text);
+  }
 
   // =========================================================
   // LOAD DATA
@@ -66,18 +104,12 @@ export default function CoursesPage() {
       } = await supabase.auth.getUser();
 
       if (!user) {
-        setMessage("You are not logged in.");
+        showMessage("You are not logged in.", "error");
         return;
       }
 
-      // -------------------------------------------------------
       // 1. GET ACTIVE SEMESTER
-      // -------------------------------------------------------
-
-      const {
-        data: semesterData,
-        error: semesterError,
-      } = await supabase
+      const { data: semesterData, error: semesterError } = await supabase
         .from("semesters")
         .select("id, name")
         .eq("user_id", user.id)
@@ -85,108 +117,68 @@ export default function CoursesPage() {
         .maybeSingle();
 
       if (semesterError) {
-        setMessage(semesterError.message);
+        showMessage(semesterError.message, "error");
         return;
       }
 
-      // -------------------------------------------------------
       // 2. NO ACTIVE SEMESTER
-      // -------------------------------------------------------
-
       if (!semesterData) {
         setSemester(null);
         setCourses([]);
-
-        setMessage(
-          "Please create or activate a semester first."
-        );
-
+        showMessage("Please create or activate a semester first.", "info");
         return;
       }
 
       setSemester(semesterData);
 
-      // -------------------------------------------------------
       // 3. GET COURSES FOR ACTIVE SEMESTER ONLY
-      // -------------------------------------------------------
-
-      const {
-        data: courseData,
-        error: courseError,
-      } = await supabase
+      const { data: courseData, error: courseError } = await supabase
         .from("courses")
-        .select(
-          "id, name, code, instructor, max_absences"
-        )
+        .select("id, name, code, instructor, max_absences")
         .eq("user_id", user.id)
-        .eq(
-          "semester_id",
-          semesterData.id
-        )
+        .eq("semester_id", semesterData.id)
         .order("name");
 
       if (courseError) {
-        setMessage(courseError.message);
+        showMessage(courseError.message, "error");
         return;
       }
 
-      const coursesList =
-        courseData ?? [];
+      const coursesList = courseData ?? [];
 
-      // -------------------------------------------------------
       // 4. GET ABSENCES FOR ACTIVE SEMESTER COURSES ONLY
-      // -------------------------------------------------------
-
       let absences: Absence[] = [];
 
       if (coursesList.length > 0) {
-        const courseIds =
-          coursesList.map(
-            (course) => course.id
-          );
+        const courseIds = coursesList.map((course) => course.id);
 
-        const {
-          data: absenceData,
-          error: absenceError,
-        } = await supabase
+        const { data: absenceData, error: absenceError } = await supabase
           .from("absences")
           .select("id, course_id")
           .eq("user_id", user.id)
           .in("course_id", courseIds);
 
         if (absenceError) {
-          setMessage(absenceError.message);
+          showMessage(absenceError.message, "error");
           return;
         }
 
-        absences =
-          absenceData ?? [];
+        absences = absenceData ?? [];
       }
 
-      // -------------------------------------------------------
       // 5. COUNT ABSENCES FOR EACH COURSE
-      // -------------------------------------------------------
+      const coursesWithCounts: Course[] = coursesList.map((course) => {
+        const absenceCount = absences.filter(
+          (absence) => absence.course_id === course.id
+        ).length;
 
-      const coursesWithCounts:
-        Course[] =
-        coursesList.map((course) => {
-          const absenceCount =
-            absences.filter(
-              (absence) =>
-                absence.course_id ===
-                course.id
-            ).length;
+        return {
+          ...course,
+          absence_count: absenceCount,
+        };
+      });
 
-          return {
-            ...course,
-            absence_count:
-              absenceCount,
-          };
-        });
-
-      setCourses(
-        coursesWithCounts
-      );
+      setCourses(coursesWithCounts);
     } finally {
       setInitialLoading(false);
     }
@@ -207,7 +199,7 @@ export default function CoursesPage() {
   }, [loadData]);
 
   // =========================================================
-  // RESET FORM
+  // FORM HELPERS
   // =========================================================
 
   function resetForm() {
@@ -218,23 +210,12 @@ export default function CoursesPage() {
     setEditingId(null);
   }
 
-  // =========================================================
-  // START EDITING
-  // =========================================================
-
-  function startEditing(
-    course: Course
-  ) {
+  function startEditing(course: Course) {
     setEditingId(course.id);
     setName(course.name);
     setCode(course.code);
-    setInstructor(
-      course.instructor ?? ""
-    );
-    setMaxAbsences(
-      String(course.max_absences)
-    );
-
+    setInstructor(course.instructor ?? "");
+    setMaxAbsences(String(course.max_absences));
     setMessage("");
 
     window.scrollTo({
@@ -247,557 +228,435 @@ export default function CoursesPage() {
   // CREATE / UPDATE COURSE
   // =========================================================
 
-  async function handleSubmit(
-    event: React.FormEvent<HTMLFormElement>
-  ) {
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    setLoading(true);
-    setMessage("");
-
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      setMessage(
-        "You are not logged in."
-      );
-      setLoading(false);
+    if (loading || deletingId !== null) {
       return;
     }
 
     if (!semester) {
-      setMessage(
-        "Please create or activate a semester first."
-      );
-      setLoading(false);
+      showMessage("Please create or activate a semester first.", "error");
       return;
     }
 
-    const trimmedName =
-      name.trim();
-
-    const trimmedCode =
-      code.trim();
-
-    const trimmedInstructor =
-      instructor.trim();
-
-    const parsedMaxAbsences =
-      Number(maxAbsences);
+    const trimmedName = name.trim();
+    const trimmedCode = code.trim();
+    const trimmedInstructor = instructor.trim();
+    const parsedMaxAbsences = Number(maxAbsences);
 
     if (!trimmedName) {
-      setMessage(
-        "Course name is required."
-      );
-      setLoading(false);
+      showMessage("Course name is required.", "error");
       return;
     }
 
     if (!trimmedCode) {
-      setMessage(
-        "Course code is required."
-      );
-      setLoading(false);
+      showMessage("Course code is required.", "error");
       return;
     }
 
-    if (
-      !Number.isInteger(
-        parsedMaxAbsences
-      ) ||
-      parsedMaxAbsences < 0
-    ) {
-      setMessage(
-        "Maximum allowed absences must be a non-negative whole number."
+    if (!Number.isInteger(parsedMaxAbsences) || parsedMaxAbsences < 0) {
+      showMessage(
+        "Maximum allowed absences must be a non-negative whole number.",
+        "error"
       );
-      setLoading(false);
       return;
     }
-
-    // =======================================================
-    // UPDATE
-    // =======================================================
 
     if (editingId) {
-      const currentCourse =
-        courses.find(
-          (course) =>
-            course.id ===
-            editingId
-        );
+      const currentCourse = courses.find((course) => course.id === editingId);
 
       if (!currentCourse) {
-        setMessage(
-          "Course not found."
-        );
-        setLoading(false);
+        showMessage("Course not found.", "error");
         return;
       }
 
-      // Don't allow changing the limit
-      // below the number of absences
-      // already recorded.
-      if (
-        parsedMaxAbsences <
-        currentCourse.absence_count
-      ) {
-        setMessage(
-          `Maximum allowed absences cannot be less than the ${currentCourse.absence_count} absences already recorded for this course.`
+      // Don't allow changing the limit below the number of absences already recorded.
+      if (parsedMaxAbsences < currentCourse.absence_count) {
+        showMessage(
+          `Maximum allowed absences cannot be less than the ${currentCourse.absence_count} absences already recorded for this course.`,
+          "error"
         );
-        setLoading(false);
         return;
       }
+    }
 
+    setLoading(true);
+    setMessage("");
+
+    try {
       const {
-        data,
-        error,
-      } = await supabase
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError || !user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
+
+      // UPDATE
+      if (editingId) {
+        const { data, error } = await supabase
+          .from("courses")
+          .update({
+            name: trimmedName,
+            code: trimmedCode,
+            instructor: trimmedInstructor || null,
+            max_absences: parsedMaxAbsences,
+          })
+          .eq("id", editingId)
+          .eq("user_id", user.id)
+          .eq("semester_id", semester.id)
+          .select("id, name, code, instructor, max_absences")
+          .single();
+
+        if (error) {
+          showMessage(
+            classifyCourseDbError(error, trimmedCode, semester.name),
+            "error"
+          );
+          return;
+        }
+
+        setCourses((currentCourses) =>
+          sortCoursesByName(
+            currentCourses.map((course) =>
+              course.id === editingId
+                ? {
+                    ...data,
+                    absence_count: course.absence_count,
+                  }
+                : course
+            )
+          )
+        );
+
+        showMessage("Course updated successfully!", "success");
+        resetForm();
+        return;
+      }
+
+      // CREATE
+      const { data, error } = await supabase
         .from("courses")
-        .update({
+        .insert({
+          user_id: user.id,
+          semester_id: semester.id,
           name: trimmedName,
           code: trimmedCode,
-          instructor:
-            trimmedInstructor ||
-            null,
-          max_absences:
-            parsedMaxAbsences,
+          instructor: trimmedInstructor || null,
+          max_absences: parsedMaxAbsences,
         })
-        .eq("id", editingId)
-        .eq(
-          "user_id",
-          user.id
-        )
-        .eq(
-          "semester_id",
-          semester.id
-        )
-        .select(
-          "id, name, code, instructor, max_absences"
-        )
+        .select("id, name, code, instructor, max_absences")
         .single();
 
       if (error) {
-        setMessage(error.message);
-        setLoading(false);
+        showMessage(
+          classifyCourseDbError(error, trimmedCode, semester.name),
+          "error"
+        );
         return;
       }
 
-      setCourses(
-        (currentCourses) =>
-          currentCourses.map(
-            (course) =>
-              course.id ===
-              editingId
-                ? {
-                    ...data,
-                    absence_count:
-                      course.absence_count,
-                  }
-                : course
-          )
+      const newCourse: Course = {
+        ...data,
+        absence_count: 0,
+      };
+
+      setCourses((currentCourses) =>
+        sortCoursesByName([...currentCourses, newCourse])
       );
 
-      setMessage(
-        "Course updated successfully!"
-      );
-
+      showMessage("Course created successfully!", "success");
       resetForm();
+    } catch (caughtError) {
+      console.error("SAVE COURSE ERROR:", caughtError);
+      showMessage(
+        caughtError instanceof Error
+          ? caughtError.message
+          : "Network error while saving course. Please try again.",
+        "error"
+      );
+    } finally {
       setLoading(false);
-      return;
     }
-
-    // =======================================================
-    // CREATE
-    // =======================================================
-
-    const {
-      data,
-      error,
-    } = await supabase
-      .from("courses")
-      .insert({
-        user_id: user.id,
-        semester_id:
-          semester.id,
-        name: trimmedName,
-        code: trimmedCode,
-        instructor:
-          trimmedInstructor ||
-          null,
-        max_absences:
-          parsedMaxAbsences,
-      })
-      .select(
-        "id, name, code, instructor, max_absences"
-      )
-      .single();
-
-    if (error) {
-      setMessage(error.message);
-      setLoading(false);
-      return;
-    }
-
-    const newCourse: Course = {
-      ...data,
-      absence_count: 0,
-    };
-
-    setCourses(
-      (currentCourses) =>
-        [...currentCourses, newCourse].sort(
-          (a, b) =>
-            a.name.localeCompare(
-              b.name
-            )
-        )
-    );
-
-    setMessage(
-      "Course created successfully!"
-    );
-
-    resetForm();
-    setLoading(false);
   }
 
   // =========================================================
   // DELETE COURSE
   // =========================================================
 
-  async function handleDelete(
-    course: Course
-  ) {
+  function requestDelete(course: Course) {
+    if (loading || deletingId !== null) {
+      return;
+    }
+
     if (course.absence_count > 0) {
-      setMessage(
-        `Cannot delete "${course.name}" because it has ${course.absence_count} recorded absence(s). Edit the course instead, or remove its absence records first.`
+      showMessage(
+        `Cannot delete "${course.name}" because it has ${course.absence_count} recorded absence(s). Edit the course instead, or remove its absence records first.`,
+        "error"
       );
       return;
     }
 
-    const confirmed =
-      window.confirm(
-        `Are you sure you want to delete "${course.name}"?`
-      );
+    setCourseToDelete(course);
+  }
 
-    if (!confirmed) {
+  async function confirmDelete() {
+    if (!courseToDelete || deletingId !== null || loading) {
       return;
     }
 
+    const course = courseToDelete;
     setDeletingId(course.id);
     setMessage("");
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
 
-    if (!user) {
-      setMessage(
-        "You are not logged in."
-      );
-      setDeletingId(null);
-      return;
-    }
+      if (userError || !user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
 
-    if (!semester) {
-      setMessage(
-        "There is no active semester."
-      );
-      setDeletingId(null);
-      return;
-    }
+      if (!semester) {
+        showMessage("There is no active semester.", "error");
+        return;
+      }
 
-    // -------------------------------------------------------
-    // Check for absence history.
-    //
-    // We deliberately do NOT automatically delete
-    // absence records.
-    // -------------------------------------------------------
-
-    const {
-      count,
-      error: absenceError,
-    } = await supabase
-      .from("absences")
-      .select(
-        "id",
-        {
+      // Check for absence history. We deliberately do NOT automatically delete absence records.
+      const { count, error: absenceError } = await supabase
+        .from("absences")
+        .select("id", {
           count: "exact",
           head: true,
-        }
-      )
-      .eq(
-        "user_id",
-        user.id
-      )
-      .eq(
-        "course_id",
-        course.id
-      );
+        })
+        .eq("user_id", user.id)
+        .eq("course_id", course.id);
 
-    if (absenceError) {
-      setMessage(
-        absenceError.message
-      );
-      setDeletingId(null);
-      return;
-    }
+      if (absenceError) {
+        showMessage(absenceError.message, "error");
+        return;
+      }
 
-    if ((count ?? 0) > 0) {
-      setMessage(
-        `Cannot delete "${course.name}" because it has ${count} recorded absence(s). Edit the course instead, or remove its absence records first.`
-      );
-      setDeletingId(null);
-      return;
-    }
+      if ((count ?? 0) > 0) {
+        showMessage(
+          `Cannot delete "${course.name}" because it has ${count} recorded absence(s). Edit the course instead, or remove its absence records first.`,
+          "error"
+        );
+        return;
+      }
 
-    // -------------------------------------------------------
-    // DELETE COURSE
-    // -------------------------------------------------------
-
-    const { error } =
-      await supabase
+      const { error } = await supabase
         .from("courses")
         .delete()
-        .eq(
-          "id",
-          course.id
-        )
-        .eq(
-          "user_id",
-          user.id
-        )
-        .eq(
-          "semester_id",
-          semester.id
-        );
+        .eq("id", course.id)
+        .eq("user_id", user.id)
+        .eq("semester_id", semester.id);
 
-    if (error) {
-      console.error(
-        "DELETE COURSE ERROR:",
-        error
+      if (error) {
+        console.error("DELETE COURSE ERROR:", error);
+        showMessage(`Unable to delete course: ${error.message}`, "error");
+        return;
+      }
+
+      setCourses((currentCourses) =>
+        currentCourses.filter((item) => item.id !== course.id)
       );
 
-      setMessage(
-        `Unable to delete course: ${error.message}`
-      );
+      if (editingId === course.id) {
+        resetForm();
+      }
 
+      showMessage("Course deleted successfully.", "success");
+    } catch (caughtError) {
+      console.error("DELETE COURSE ERROR:", caughtError);
+      showMessage(
+        caughtError instanceof Error
+          ? `Unable to delete course: ${caughtError.message}`
+          : "Network error while deleting course. Please try again.",
+        "error"
+      );
+    } finally {
       setDeletingId(null);
-      return;
+      setCourseToDelete(null);
     }
+  }
 
-    setCourses(
-      (currentCourses) =>
-        currentCourses.filter(
-          (item) =>
-            item.id !==
-            course.id
-        )
+  // =========================================================
+  // LOADING
+  // =========================================================
+
+  if (initialLoading) {
+    return (
+      <main className="flex-1 bg-background">
+        <CoursesSkeleton />
+      </main>
     );
-
-    if (
-      editingId === course.id
-    ) {
-      resetForm();
-    }
-
-    setMessage(
-      "Course deleted successfully."
-    );
-
-    setDeletingId(null);
   }
 
   // =========================================================
   // PAGE
   // =========================================================
 
-  if (initialLoading) {
-    return (
-      <main className="min-h-screen bg-slate-50 px-6 py-10 dark:bg-slate-950">
-        <div className="mx-auto w-full max-w-5xl">
-          <p className="text-slate-500 dark:text-slate-400">
-            Loading courses...
-          </p>
-        </div>
-      </main>
-    );
-  }
-
   return (
-    <main className="min-h-screen bg-slate-50 px-6 py-10 dark:bg-slate-950">
+    <main className="flex-1 bg-background text-foreground">
+      <PageContainer>
+        <PageHeader
+          eyebrow="Curriculum"
+          title="Courses"
+          description="Manage courses and absence limits for your active semester."
+          badge={
+            semester ? (
+              <StatusBadge variant="active" label={semester.name} />
+            ) : (
+              <StatusBadge variant="inactive" label="No active semester" />
+            )
+          }
+          actions={
+            semester ? (
+              <Link
+                href="/absences"
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
+              >
+                <ClipboardCheckIcon className="h-4 w-4 text-muted" />
+                <span>Absences</span>
+              </Link>
+            ) : (
+              <Link
+                href="/semester"
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90"
+              >
+                <CalendarIcon className="h-4 w-4" />
+                <span>Manage semesters</span>
+              </Link>
+            )
+          }
+        />
 
-      <div className="mx-auto w-full max-w-5xl">
-
-        {/* =================================================
-            HEADER
-        ================================================= */}
-
-        <div className="mb-8">
-
-          <h1 className="text-4xl font-bold text-slate-900 dark:text-slate-100">
-            Courses
-          </h1>
-
-          <p className="mt-2 text-slate-500 dark:text-slate-400">
-            Manage courses for your active semester
-          </p>
-
-        </div>
-
-        {/* =================================================
-            ACTIVE SEMESTER
-        ================================================= */}
-
-        {semester ? (
-
-          <div className="mb-6 rounded-2xl bg-white p-6 shadow-sm dark:bg-slate-900 dark:shadow-none">
-
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              Active Semester
-            </p>
-
-            <h2 className="mt-1 text-2xl font-semibold text-slate-900 dark:text-slate-100">
-              {semester.name}
-            </h2>
-
-          </div>
-
-        ) : (
-
-          <div className="mb-6 rounded-2xl bg-white p-8 text-center shadow-sm dark:bg-slate-900">
-
-            <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-              No Active Semester
-            </h2>
-
-            <p className="mt-3 text-slate-500 dark:text-slate-400">
-              Create or activate a semester
-              before managing courses.
-            </p>
-
-            <a
-              href="/semester"
-              className="mt-6 inline-block rounded-xl bg-slate-900 px-6 py-3 font-medium text-white transition hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
-            >
-              Manage Semesters
-            </a>
-
-          </div>
+        {message && (
+          <AlertBanner
+            variant={messageVariant}
+            className="mb-6"
+            onDismiss={() => setMessage("")}
+          >
+            {message}
+          </AlertBanner>
         )}
 
-        {semester && (
+        {!semester ? (
+          <Card padding="lg" className="text-center">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-surface-muted text-muted-strong">
+              <CalendarIcon className="h-6 w-6" />
+            </div>
 
-          <div className="grid gap-6 lg:grid-cols-2">
+            <h2 className="mt-4 text-lg font-semibold text-foreground">
+              No active semester
+            </h2>
 
-            {/* =================================================
-                ADD / EDIT COURSE
-            ================================================= */}
+            <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-muted">
+              Create or activate a semester before adding and managing courses.
+            </p>
 
-            <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900 dark:shadow-none">
-
-              <h2 className="mb-6 text-2xl font-semibold text-slate-900 dark:text-slate-100">
-                {editingId
-                  ? "Edit Course"
-                  : "Add Course"}
-              </h2>
-
-              <form
-                onSubmit={handleSubmit}
-                className="space-y-5"
+            <div className="mt-6">
+              <Link
+                href="/semester"
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-brand px-5 py-2.5 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90"
               >
-
-                {/* COURSE NAME */}
-
+                <span>Manage semesters</span>
+                <ArrowRightIcon className="h-4 w-4" />
+              </Link>
+            </div>
+          </Card>
+        ) : (
+          <div className="grid items-start gap-6 lg:grid-cols-[380px_1fr]">
+            {/* ADD / EDIT COURSE FORM */}
+            <Card padding="md" className="lg:sticky lg:top-24">
+              <CardHeader className="mb-5">
                 <div>
+                  <CardTitle>
+                    {editingId ? "Edit Course" : "Add Course"}
+                  </CardTitle>
+                  <p className="mt-1 text-sm text-muted">
+                    {editingId
+                      ? "Update course details or adjust the absence limit."
+                      : `Adding to ${semester.name}`}
+                  </p>
+                </div>
 
+                {editingId && (
+                  <StatusBadge variant="ongoing" label="Editing" size="sm" />
+                )}
+              </CardHeader>
+
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <div>
                   <label
                     htmlFor="name"
-                    className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                    className="mb-1.5 block text-sm font-medium text-foreground"
                   >
-                    Course Name
+                    Course name
                   </label>
 
                   <input
                     id="name"
                     type="text"
                     value={name}
-                    onChange={(event) =>
-                      setName(
-                        event.target.value
-                      )
-                    }
+                    onChange={(event) => setName(event.target.value)}
                     required
                     placeholder="e.g. Computer Networks"
-                    className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none placeholder:text-slate-300 focus:border-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-slate-400"
+                    className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted transition focus:border-accent"
                   />
-
                 </div>
 
-                {/* COURSE CODE */}
-
                 <div>
-
                   <label
                     htmlFor="code"
-                    className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                    className="mb-1.5 block text-sm font-medium text-foreground"
                   >
-                    Course Code
+                    Course code
                   </label>
 
                   <input
                     id="code"
                     type="text"
                     value={code}
-                    onChange={(event) =>
-                      setCode(
-                        event.target.value
-                      )
-                    }
+                    onChange={(event) => setCode(event.target.value)}
                     required
                     placeholder="e.g. CS301"
-                    className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none placeholder:text-slate-300 focus:border-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-slate-400"
+                    className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted transition focus:border-accent"
                   />
-
                 </div>
 
-                {/* INSTRUCTOR */}
-
                 <div>
-
                   <label
                     htmlFor="instructor"
-                    className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                    className="mb-1.5 block text-sm font-medium text-foreground"
                   >
-                    Instructor
+                    Instructor{" "}
+                    <span className="font-normal text-muted">(optional)</span>
                   </label>
 
                   <input
                     id="instructor"
                     type="text"
                     value={instructor}
-                    onChange={(event) =>
-                      setInstructor(
-                        event.target.value
-                      )
-                    }
+                    onChange={(event) => setInstructor(event.target.value)}
                     placeholder="e.g. Dr. Sharma"
-                    className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none placeholder:text-slate-300 focus:border-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-slate-400"
+                    className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted transition focus:border-accent"
                   />
-
                 </div>
 
-                {/* MAX ABSENCES */}
-
                 <div>
-
                   <label
                     htmlFor="maxAbsences"
-                    className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                    className="mb-1.5 block text-sm font-medium text-foreground"
                   >
-                    Maximum Allowed Absences
+                    Maximum allowed absences
                   </label>
 
                   <input
@@ -806,42 +665,35 @@ export default function CoursesPage() {
                     min="0"
                     step="1"
                     value={maxAbsences}
-                    onChange={(event) =>
-                      setMaxAbsences(
-                        event.target.value
-                      )
-                    }
+                    onChange={(event) => setMaxAbsences(event.target.value)}
                     required
-                    className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-slate-400"
+                    className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted transition focus:border-accent"
                   />
 
                   {editingId && (
-                    <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                      The limit cannot be
-                      reduced below the
-                      number of absences
+                    <p className="mt-1.5 text-xs text-muted">
+                      The limit cannot be reduced below the number of absences
                       already recorded.
                     </p>
                   )}
-
                 </div>
 
-                {/* BUTTONS */}
-
-                <div className="flex gap-3">
-
+                <div className="flex flex-col gap-2.5 pt-1 sm:flex-row">
                   <button
                     type="submit"
                     disabled={loading}
-                    className="flex-1 rounded-xl bg-slate-900 px-4 py-3 font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-slate-700 dark:hover:bg-slate-600"
+                    className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2.5 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {loading
-                      ? editingId
-                        ? "Saving..."
-                        : "Creating..."
-                      : editingId
-                      ? "Save Changes"
-                      : "Create Course"}
+                    {!editingId && <PlusIcon className="h-4 w-4" />}
+                    <span>
+                      {loading
+                        ? editingId
+                          ? "Saving..."
+                          : "Creating..."
+                        : editingId
+                          ? "Save changes"
+                          : "Create course"}
+                    </span>
                   </button>
 
                   {editingId && (
@@ -852,241 +704,262 @@ export default function CoursesPage() {
                         setMessage("");
                       }}
                       disabled={loading}
-                      className="rounded-xl border border-slate-300 px-4 py-3 font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="inline-flex min-h-11 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2.5 text-sm font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       Cancel
                     </button>
                   )}
-
                 </div>
-
               </form>
+            </Card>
 
-              {message && (
-                <p className="mt-5 whitespace-pre-line rounded-xl bg-slate-100 p-4 text-sm text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                  {message}
-                </p>
-              )}
-
-            </div>
-
-            {/* =================================================
-                YOUR COURSES
-            ================================================= */}
-
-            <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900 dark:shadow-none">
-
-              <h2 className="mb-6 text-2xl font-semibold text-slate-900 dark:text-slate-100">
-                Your Courses
-              </h2>
-
-              {courses.length === 0 ? (
-
-                <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-
-                  <p className="text-slate-500 dark:text-slate-400">
-                    No courses added yet.
+            {/* YOUR COURSES */}
+            <Card padding="none" className="overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowCourses((current) => !current)}
+                aria-expanded={showCourses}
+                aria-controls={coursesRegionId}
+                className="flex w-full items-center justify-between gap-4 p-5 text-left transition hover:bg-surface-muted/40 sm:p-6"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-lg font-semibold tracking-tight text-foreground sm:text-xl">
+                      Your Courses
+                    </h2>
+                    {courses.length > 0 && (
+                      <StatusBadge
+                        variant="neutral"
+                        label={`${courses.length} total`}
+                        showDot={false}
+                        size="sm"
+                      />
+                    )}
+                  </div>
+                  <p className="mt-1 text-sm text-muted">
+                    {courses.length === 0
+                      ? "Courses added to this semester will appear here."
+                      : `${courses.length} ${
+                          courses.length === 1 ? "course" : "courses"
+                        } in ${semester.name}`}
                   </p>
-
-                  <p className="mt-1 text-sm text-slate-400 dark:text-slate-500">
-                    Add your first course
-                    using the form.
-                  </p>
-
                 </div>
 
-              ) : (
+                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-muted text-muted-strong">
+                  <ChevronDownIcon
+                    className={`h-4 w-4 transition-transform duration-200 ${
+                      showCourses ? "rotate-180" : ""
+                    }`}
+                  />
+                </span>
+              </button>
 
-                <div className="space-y-4">
-
-                  {courses.map(
-                    (course) => {
-
-                      const remaining =
-                        Math.max(
-                          course.max_absences -
-                            course.absence_count,
+              {showCourses && (
+                <div
+                  id={coursesRegionId}
+                  role="region"
+                  aria-label="Your Courses"
+                  className="border-t border-border p-5 sm:p-6"
+                >
+                  {courses.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-border bg-surface-muted/50 px-5 py-10 text-center">
+                      <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-surface text-muted-strong">
+                        <BookOpenIcon className="h-5 w-5" />
+                      </div>
+                      <p className="mt-3 text-sm font-semibold text-foreground">
+                        No courses added yet
+                      </p>
+                      <p className="mt-1 text-sm text-muted">
+                        Add your first course using the form to start tracking
+                        absences.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {courses.map((course) => {
+                        const remaining = Math.max(
+                          course.max_absences - course.absence_count,
                           0
                         );
+                        const limitReached =
+                          course.absence_count >= course.max_absences;
+                        const gettingClose = !limitReached && remaining <= 2;
 
-                      const limitReached =
-                        course.absence_count >=
-                        course.max_absences;
+                        const percentage =
+                          course.max_absences > 0
+                            ? Math.min(
+                                (course.absence_count / course.max_absences) *
+                                  100,
+                                100
+                              )
+                            : 0;
 
-                      const gettingClose =
-                        !limitReached &&
-                        remaining <= 2;
+                        const isEditingThis = editingId === course.id;
 
-                      return (
-                        <div
-                          key={course.id}
-                          className="rounded-xl border border-slate-200 p-5 dark:border-slate-700 dark:bg-slate-800"
-                        >
+                        return (
+                          <div
+                            key={course.id}
+                            className={`rounded-xl border p-5 transition ${
+                              isEditingThis
+                                ? "border-accent bg-surface"
+                                : "border-border bg-surface-muted/40"
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="text-base font-semibold text-foreground">
+                                    {course.name}
+                                  </h3>
+                                  <span className="rounded-md border border-border bg-surface px-2 py-0.5 font-mono text-xs font-medium text-muted-strong">
+                                    {course.code}
+                                  </span>
+                                </div>
 
-                          {/* COURSE HEADER */}
+                                {course.instructor && (
+                                  <p className="mt-1 text-sm text-muted">
+                                    Instructor: {course.instructor}
+                                  </p>
+                                )}
+                              </div>
 
-                          <div className="flex items-start justify-between gap-4">
-
-                            <div className="min-w-0">
-
-                              <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                                {course.name}
-                              </h3>
-
-                              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                                Code:{" "}
-                                {course.code}
-                              </p>
-
-                              {course.instructor && (
-                                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                                  Instructor:{" "}
-                                  {
-                                    course.instructor
-                                  }
-                                </p>
+                              {limitReached ? (
+                                <StatusBadge
+                                  variant="danger"
+                                  label="Limit Reached"
+                                  size="sm"
+                                />
+                              ) : gettingClose ? (
+                                <StatusBadge
+                                  variant="warning"
+                                  label="Getting Close"
+                                  size="sm"
+                                />
+                              ) : (
+                                <StatusBadge
+                                  variant="safe"
+                                  label="Safe"
+                                  size="sm"
+                                />
                               )}
-
                             </div>
 
-                            {/* STATUS */}
+                            {/* STATS & PROGRESS */}
+                            <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl border border-border bg-surface p-3 text-center">
+                              <div>
+                                <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                                  Allowed
+                                </p>
+                                <p className="mt-0.5 text-sm font-semibold text-foreground">
+                                  {course.max_absences}
+                                </p>
+                              </div>
 
-                            {limitReached ? (
+                              <div className="border-x border-border">
+                                <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                                  Taken
+                                </p>
+                                <p className="mt-0.5 text-sm font-semibold text-foreground">
+                                  {course.absence_count}
+                                </p>
+                              </div>
 
-                              <span className="shrink-0 rounded-full bg-red-100 px-3 py-1 text-xs font-semibold text-red-700 dark:bg-red-950 dark:text-red-300">
-                                Limit Reached
-                              </span>
+                              <div>
+                                <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                                  Remaining
+                                </p>
+                                <p className="mt-0.5 text-sm font-semibold text-foreground">
+                                  {remaining}
+                                </p>
+                              </div>
+                            </div>
 
-                            ) : gettingClose ? (
+                            <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-border">
+                              <div
+                                className={`h-full rounded-full transition-all ${
+                                  limitReached
+                                    ? "bg-danger"
+                                    : gettingClose
+                                      ? "bg-warning"
+                                      : "bg-success"
+                                }`}
+                                style={{
+                                  width: `${percentage}%`,
+                                }}
+                              />
+                            </div>
 
-                              <span className="shrink-0 rounded-full bg-yellow-100 px-3 py-1 text-xs font-semibold text-yellow-700 dark:bg-yellow-950 dark:text-yellow-300">
-                                Getting Close
-                              </span>
-
-                            ) : (
-
-                              <span className="shrink-0 rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-700 dark:bg-green-950 dark:text-green-300">
-                                Safe
-                              </span>
-
+                            {limitReached && (
+                              <AlertBanner variant="error" className="mt-4">
+                                Maximum absence limit reached.
+                              </AlertBanner>
                             )}
 
-                          </div>
+                            {gettingClose && (
+                              <AlertBanner variant="warning" className="mt-4">
+                                Warning: only {remaining}{" "}
+                                {remaining === 1 ? "absence" : "absences"}{" "}
+                                remaining.
+                              </AlertBanner>
+                            )}
 
-                          {/* ABSENCE INFORMATION */}
+                            <div className="mt-4 flex flex-wrap gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => startEditing(course)}
+                                disabled={loading || deletingId === course.id}
+                                className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-border-strong bg-surface px-3 py-2 text-xs font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <PencilIcon className="h-3.5 w-3.5 text-muted" />
+                                <span>Edit</span>
+                              </button>
 
-                          <div className="mt-4 space-y-2">
-
-                            <p className="text-sm text-slate-600 dark:text-slate-300">
-                              Maximum allowed
-                              absences:{" "}
-                              <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                {
-                                  course.max_absences
-                                }
-                              </span>
-                            </p>
-
-                            <p className="text-sm text-slate-600 dark:text-slate-300">
-                              Absences taken:{" "}
-                              <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                {
-                                  course.absence_count
-                                }
-                              </span>
-                            </p>
-
-                            <p className="text-sm text-slate-600 dark:text-slate-300">
-                              Remaining
-                              absences:{" "}
-                              <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                {remaining}
-                              </span>
-                            </p>
-
-                          </div>
-
-                          {/* LIMIT MESSAGE */}
-
-                          {limitReached && (
-                            <div className="mt-4 rounded-xl bg-red-50 p-3 text-sm font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
-                              Maximum absence
-                              limit reached.
+                              <button
+                                type="button"
+                                onClick={() => requestDelete(course)}
+                                disabled={deletingId === course.id || loading}
+                                className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-red-500/25 bg-surface px-3 py-2 text-xs font-medium text-red-600 transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400"
+                              >
+                                <TrashIcon className="h-3.5 w-3.5" />
+                                <span>
+                                  {deletingId === course.id
+                                    ? "Deleting..."
+                                    : "Delete"}
+                                </span>
+                              </button>
                             </div>
-                          )}
-
-                          {/* WARNING */}
-
-                          {gettingClose && (
-                            <div className="mt-4 rounded-xl bg-yellow-50 p-3 text-sm font-medium text-yellow-700 dark:bg-yellow-950/50 dark:text-yellow-300">
-                              Warning: only{" "}
-                              {remaining}{" "}
-                              absence
-                              {remaining === 1
-                                ? ""
-                                : "s"}{" "}
-                              remaining.
-                            </div>
-                          )}
-
-                          {/* ACTIONS */}
-
-                          <div className="mt-5 flex gap-3">
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                startEditing(
-                                  course
-                                )
-                              }
-                              disabled={
-                                loading ||
-                                deletingId ===
-                                  course.id
-                              }
-                              className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700"
-                            >
-                              Edit
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleDelete(
-                                  course
-                                )
-                              }
-                              disabled={
-                                deletingId ===
-                                  course.id ||
-                                loading
-                              }
-                              className="flex-1 rounded-lg border border-red-200 px-3 py-2 text-sm font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950"
-                            >
-                              {deletingId ===
-                              course.id
-                                ? "Deleting..."
-                                : "Delete"}
-                            </button>
-
                           </div>
-
-                        </div>
-                      );
-                    }
+                        );
+                      })}
+                    </div>
                   )}
-
                 </div>
-
               )}
-
-            </div>
-
+            </Card>
           </div>
         )}
+      </PageContainer>
 
-      </div>
+      <ConfirmDialog
+        open={courseToDelete !== null}
+        title="Delete course"
+        description={
+          courseToDelete
+            ? `Are you sure you want to delete "${courseToDelete.name}"? This action cannot be undone.`
+            : ""
+        }
+        variant="danger"
+        confirmLabel="Delete course"
+        loading={
+          courseToDelete !== null && deletingId === courseToDelete.id
+        }
+        onConfirm={confirmDelete}
+        onCancel={() => {
+          if (!deletingId) {
+            setCourseToDelete(null);
+          }
+        }}
+      />
     </main>
   );
 }

@@ -1,11 +1,37 @@
 "use client";
 
+import AlertBanner from "@/app/components/ui/AlertBanner";
+import { Card, CardTitle } from "@/app/components/ui/Card";
+import {
+  AcademicCapIcon,
+  ArrowLeftIcon,
+  BarChartIcon,
+  BellIcon,
+  BookOpenIcon,
+  CalendarIcon,
+  EyeIcon,
+  EyeOffIcon,
+  LockIcon,
+  LogOutIcon,
+  MailIcon,
+  ShieldCheckIcon,
+  UserIcon,
+} from "@/app/components/ui/Icons";
+import PageContainer from "@/app/components/ui/PageContainer";
+import PageHeader from "@/app/components/ui/PageHeader";
+import StatusBadge from "@/app/components/ui/StatusBadge";
+import {
+  classifyLoginError,
+  classifyPasswordResetUpdateError,
+  extractAuthErrorInfo,
+  isAuthNetworkError,
+  isAuthRateLimitError,
+  isAuthSessionError,
+} from "@/lib/auth-feedback";
+import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useSyncExternalStore } from "react";
-
-import AcademicLogo from "@/app/components/AcademicLogo";
-import { createClient } from "@/lib/supabase/client";
 
 const DEFAULT_NOTIFICATIONS = {
   attendance: true,
@@ -26,7 +52,13 @@ function subscribeNotifications(callback: () => void) {
 }
 
 function getNotificationsSnapshot() {
-  const raw = localStorage.getItem("academic-notification-preferences");
+  let raw: string | null = null;
+
+  try {
+    raw = localStorage.getItem("academic-notification-preferences");
+  } catch {
+    return cachedNotifications;
+  }
 
   if (!raw) {
     cachedNotificationsRaw = null;
@@ -39,14 +71,20 @@ function getNotificationsSnapshot() {
   }
 
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     cachedNotificationsRaw = raw;
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      cachedNotifications = DEFAULT_NOTIFICATIONS;
+      return DEFAULT_NOTIFICATIONS;
+    }
+
+    const record = parsed as Record<string, unknown>;
     cachedNotifications = {
       attendance:
-        typeof parsed.attendance === "boolean" ? parsed.attendance : true,
-      classes: typeof parsed.classes === "boolean" ? parsed.classes : true,
-      academic:
-        typeof parsed.academic === "boolean" ? parsed.academic : true,
+        typeof record.attendance === "boolean" ? record.attendance : true,
+      classes: typeof record.classes === "boolean" ? record.classes : true,
+      academic: typeof record.academic === "boolean" ? record.academic : true,
     };
     return cachedNotifications;
   } catch {
@@ -83,44 +121,72 @@ export default function SettingsPage() {
   const notifications = useSyncExternalStore(
     subscribeNotifications,
     getNotificationsSnapshot,
-    getNotificationsServerSnapshot,
+    getNotificationsServerSnapshot
   );
 
-  function toggleNotification(
-    key: "attendance" | "classes" | "academic",
-  ) {
+  function toggleNotification(key: "attendance" | "classes" | "academic") {
     const updated = {
       ...notifications,
       [key]: !notifications[key],
     };
 
-    localStorage.setItem(
-      "academic-notification-preferences",
-      JSON.stringify(updated),
-    );
-    window.dispatchEvent(new Event("academic-notifications-change"));
+    try {
+      localStorage.setItem(
+        "academic-notification-preferences",
+        JSON.stringify(updated)
+      );
+      window.dispatchEvent(new Event("academic-notifications-change"));
 
-    setMessage("Notification preferences saved.");
-    setError("");
+      setMessage("Notification preferences saved.");
+      setError("");
+    } catch {
+      setMessage("");
+      setError(
+        "Unable to save notification preferences because browser storage is unavailable."
+      );
+    }
   }
 
   async function handleSignOut() {
+    if (signingOut) {
+      return;
+    }
+
     setSigningOut(true);
     setMessage("");
     setError("");
 
-    const supabase = createClient();
+    try {
+      const supabase = createClient();
 
-    const { error: signOutError } = await supabase.auth.signOut();
+      const { error: signOutError } = await supabase.auth.signOut();
 
-    if (signOutError) {
-      setError(signOutError.message);
+      if (signOutError) {
+        const info = extractAuthErrorInfo(signOutError);
+        if (isAuthNetworkError(info)) {
+          setError(
+            "Network error while signing out. Please check your connection and try again."
+          );
+        } else {
+          setError(
+            info.message || "Unable to sign out right now. Please try again."
+          );
+        }
+        setSigningOut(false);
+        return;
+      }
+
+      router.replace("/login");
+      router.refresh();
+    } catch (caughtError) {
+      const info = extractAuthErrorInfo(caughtError);
+      setError(
+        isAuthNetworkError(info)
+          ? "Network error while signing out. Please check your connection and try again."
+          : info.message || "Unable to sign out right now. Please try again."
+      );
       setSigningOut(false);
-      return;
     }
-
-    router.replace("/login");
-    router.refresh();
   }
 
   function openPasswordForm() {
@@ -157,9 +223,13 @@ export default function SettingsPage() {
   }
 
   async function handleChangePassword(
-    event: React.FormEvent<HTMLFormElement>,
+    event: React.FormEvent<HTMLFormElement>
   ) {
     event.preventDefault();
+
+    if (updatingPassword) {
+      return;
+    }
 
     setMessage("");
     setError("");
@@ -181,156 +251,162 @@ export default function SettingsPage() {
 
     if (currentPassword === newPassword) {
       setError(
-        "Your new password must be different from your current password.",
+        "Your new password must be different from your current password."
       );
       return;
     }
 
     setUpdatingPassword(true);
 
-    const supabase = createClient();
+    try {
+      const supabase = createClient();
 
-    /*
-     * Get the currently authenticated user first.
-     * We need the user's email to verify the current password.
-     */
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser();
+      /*
+       * Get the currently authenticated user first.
+       * We need the user's email to verify the current password.
+       */
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
 
-    if (userError || !user?.email) {
-      setError("Unable to verify your account. Please sign in again.");
-      setUpdatingPassword(false);
-      return;
-    }
+      if (userError) {
+        const info = extractAuthErrorInfo(userError);
+        if (isAuthNetworkError(info)) {
+          setError(
+            "Network error while verifying your account. Please check your connection and try again."
+          );
+          return;
+        }
+        if (isAuthRateLimitError(info)) {
+          setError(
+            "Too many requests right now. Please wait a few minutes and try again."
+          );
+          return;
+        }
+        if (isAuthSessionError(info)) {
+          setError("Your session has expired. Please sign in again.");
+          return;
+        }
+        setError(
+          info.message ||
+            "Unable to verify your account right now. Please try again."
+        );
+        return;
+      }
 
-    /*
-     * Verify the current password before allowing the password change.
-     *
-     * This also gives Supabase a recent authenticated login before
-     * updateUser() is called.
-     */
-    const { error: verificationError } =
-      await supabase.auth.signInWithPassword({
-        email: user.email,
-        password: currentPassword,
+      if (!user?.email) {
+        setError("Your session has expired. Please sign in again.");
+        return;
+      }
+
+      /*
+       * Verify the current password before allowing the password change.
+       * This also gives Supabase a recent authenticated login before updateUser() is called.
+       */
+      const { error: verificationError } =
+        await supabase.auth.signInWithPassword({
+          email: user.email,
+          password: currentPassword,
+        });
+
+      if (verificationError) {
+        const classified = classifyLoginError(verificationError);
+        if (classified.category === "invalid_credentials") {
+          setError("Your current password is incorrect.");
+        } else {
+          setError(classified.message);
+        }
+        return;
+      }
+
+      /*
+       * Update the password through Supabase Auth.
+       */
+      const { error: updateError } = await supabase.auth.updateUser({
+        password: newPassword,
       });
 
-    if (verificationError) {
-      setError("Your current password is incorrect.");
+      if (updateError) {
+        const classified = classifyPasswordResetUpdateError(updateError);
+        setError(classified.message);
+        return;
+      }
+
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+
+      setShowCurrentPassword(false);
+      setShowNewPassword(false);
+      setShowConfirmPassword(false);
+
+      setChangingPassword(false);
+      setMessage("Your password has been changed successfully.");
+    } catch (caughtError) {
+      const classified = classifyPasswordResetUpdateError(caughtError);
+      setError(classified.message);
+    } finally {
       setUpdatingPassword(false);
-      return;
     }
-
-    /*
-     * Update the password through Supabase Auth.
-     * No database table is modified here.
-     */
-    const { error: updateError } = await supabase.auth.updateUser({
-      password: newPassword,
-    });
-
-    if (updateError) {
-      setError(updateError.message);
-      setUpdatingPassword(false);
-      return;
-    }
-
-    /*
-     * Clear the password form after a successful update.
-     */
-    setCurrentPassword("");
-    setNewPassword("");
-    setConfirmPassword("");
-
-    setShowCurrentPassword(false);
-    setShowNewPassword(false);
-    setShowConfirmPassword(false);
-
-    setChangingPassword(false);
-    setUpdatingPassword(false);
-
-    setMessage("Your password has been changed successfully.");
   }
 
   return (
-    <main className="min-h-screen bg-slate-50 px-4 py-8 dark:bg-slate-950 sm:px-6 lg:px-8">
-      <div className="mx-auto w-full max-w-5xl">
-        {/* Header */}
-        <header className="mb-8">
-          <div className="flex items-center justify-between gap-4">
-            <AcademicLogo size="sm" href="/dashboard" />
-
+    <main className="flex-1 bg-background text-foreground">
+      <PageContainer>
+        <PageHeader
+          eyebrow="Account"
+          title="Settings"
+          description="Manage your account, security, notifications, and academic preferences."
+          actions={
             <Link
               href="/dashboard"
-              className="inline-flex min-h-10 items-center rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
             >
-              Back to dashboard
+              <ArrowLeftIcon className="h-4 w-4 text-muted" />
+              <span>Back to dashboard</span>
             </Link>
-          </div>
-
-          <div className="mt-8">
-            <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-              Account
-            </p>
-
-            <h1 className="mt-1 text-3xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
-              Settings
-            </h1>
-
-            <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-400 sm:text-base">
-              Manage your account, security, notifications, and academic
-              preferences.
-            </p>
-          </div>
-        </header>
+          }
+        />
 
         <div className="space-y-6">
           {/* Feedback */}
           {(message || error) && (
-            <div
-              role="status"
-              className={`rounded-xl border px-4 py-3 text-sm ${
-                error
-                  ? "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"
-                  : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300"
-              }`}
+            <AlertBanner
+              variant={error ? "error" : "success"}
+              onDismiss={() => {
+                setMessage("");
+                setError("");
+              }}
             >
               {error || message}
-            </div>
+            </AlertBanner>
           )}
 
           {/* Account */}
-          <section className="rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
-            <div className="border-b border-slate-200 px-5 py-5 dark:border-slate-700 sm:px-6">
-              <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
+          <Card padding="none" className="overflow-hidden">
+            <div className="border-b border-border px-5 py-5 sm:px-6">
+              <p className="text-xs font-medium uppercase tracking-wider text-muted">
                 Account
               </p>
-
-              <h2 className="mt-1 text-xl font-semibold text-slate-950 dark:text-white">
-                Account settings
-              </h2>
-
-              <p className="mt-1 text-sm leading-6 text-slate-600 dark:text-slate-400">
+              <CardTitle className="mt-1">Account settings</CardTitle>
+              <p className="mt-1 text-sm text-muted">
                 Manage your personal information and account details.
               </p>
             </div>
 
-            <div className="divide-y divide-slate-200 dark:divide-slate-700">
-              {/* Profile */}
+            <div className="divide-y divide-border">
               <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-                <div className="flex items-start gap-4">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-lg dark:bg-slate-800">
-                    👤
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                    <UserIcon className="h-5 w-5" />
                   </div>
 
                   <div>
-                    <h3 className="font-medium text-slate-900 dark:text-white">
+                    <h3 className="text-sm font-semibold text-foreground">
                       Profile
                     </h3>
-
-                    <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
+                    <p className="mt-1 text-sm text-muted">
                       Update your name, program, department, and academic
                       information.
                     </p>
@@ -339,69 +415,61 @@ export default function SettingsPage() {
 
                 <Link
                   href="/profile"
-                  className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
                 >
                   Open profile
                 </Link>
               </div>
 
-              {/* Email */}
-              <div className="flex items-start gap-4 px-5 py-5 sm:px-6">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-lg dark:bg-slate-800">
-                  ✉️
+              <div className="flex items-start gap-3.5 px-5 py-5 sm:px-6">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                  <MailIcon className="h-5 w-5" />
                 </div>
 
                 <div>
-                  <h3 className="font-medium text-slate-900 dark:text-white">
+                  <h3 className="text-sm font-semibold text-foreground">
                     Email address
                   </h3>
-
-                  <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
+                  <p className="mt-1 text-sm text-muted">
                     Your account email is managed through your authentication
                     provider.
                   </p>
-
-                  <p className="mt-2 text-xs font-medium text-slate-400 dark:text-slate-500">
+                  <p className="mt-1.5 text-xs font-medium text-muted">
                     Email management will be added with account security
                     features.
                   </p>
                 </div>
               </div>
             </div>
-          </section>
+          </Card>
 
           {/* Security */}
-          <section className="rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
-            <div className="border-b border-slate-200 px-5 py-5 dark:border-slate-700 sm:px-6">
-              <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
+          <Card padding="none" className="overflow-hidden">
+            <div className="border-b border-border px-5 py-5 sm:px-6">
+              <p className="text-xs font-medium uppercase tracking-wider text-muted">
                 Security
               </p>
-
-              <h2 className="mt-1 text-xl font-semibold text-slate-950 dark:text-white">
-                Account security
-              </h2>
-
-              <p className="mt-1 text-sm leading-6 text-slate-600 dark:text-slate-400">
+              <CardTitle className="mt-1">Account security</CardTitle>
+              <p className="mt-1 text-sm text-muted">
                 Manage how your Academic account is protected.
               </p>
             </div>
 
-            <div className="divide-y divide-slate-200 dark:divide-slate-700">
+            <div className="divide-y divide-border">
               {/* Change password */}
               <div className="px-5 py-5 sm:px-6">
                 {!changingPassword ? (
                   <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex items-start gap-4">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-lg dark:bg-slate-800">
-                        🔐
+                    <div className="flex items-start gap-3.5">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                        <LockIcon className="h-5 w-5" />
                       </div>
 
                       <div>
-                        <h3 className="font-medium text-slate-900 dark:text-white">
+                        <h3 className="text-sm font-semibold text-foreground">
                           Password
                         </h3>
-
-                        <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
+                        <p className="mt-1 text-sm text-muted">
                           Change your password or recover access to your
                           account.
                         </p>
@@ -411,29 +479,25 @@ export default function SettingsPage() {
                     <button
                       type="button"
                       onClick={openPasswordForm}
-                      className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                      className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
                     >
                       Change password
                     </button>
                   </div>
                 ) : (
-                  <form
-                    onSubmit={handleChangePassword}
-                    className="space-y-5"
-                  >
-                    <div className="flex items-start gap-4">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-lg dark:bg-slate-800">
-                        🔐
+                  <form onSubmit={handleChangePassword} className="space-y-4">
+                    <div className="flex items-start gap-3.5">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                        <LockIcon className="h-5 w-5" />
                       </div>
 
                       <div>
-                        <h3 className="font-medium text-slate-900 dark:text-white">
+                        <h3 className="text-sm font-semibold text-foreground">
                           Change password
                         </h3>
-
-                        <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
-                          Enter your current password and choose a new
-                          password for your Academic account.
+                        <p className="mt-1 text-sm text-muted">
+                          Enter your current password and choose a new password
+                          for your Academic account.
                         </p>
                       </div>
                     </div>
@@ -442,7 +506,7 @@ export default function SettingsPage() {
                     <div>
                       <label
                         htmlFor="current-password"
-                        className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                        className="mb-1.5 block text-sm font-medium text-foreground"
                       >
                         Current password
                       </label>
@@ -450,30 +514,35 @@ export default function SettingsPage() {
                       <div className="relative">
                         <input
                           id="current-password"
-                          type={
-                            showCurrentPassword ? "text" : "password"
-                          }
+                          type={showCurrentPassword ? "text" : "password"}
                           value={currentPassword}
                           onChange={(event) =>
                             setCurrentPassword(event.target.value)
                           }
                           autoComplete="current-password"
                           disabled={updatingPassword}
-                          className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 pr-20 text-sm text-slate-900 outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-slate-400 dark:focus:ring-slate-700"
                           placeholder="Enter current password"
+                          className="min-h-11 w-full rounded-xl border border-border-strong bg-surface py-2.5 pl-3.5 pr-11 text-sm text-foreground placeholder:text-muted transition focus:border-accent disabled:cursor-not-allowed disabled:opacity-60"
                         />
 
                         <button
                           type="button"
                           onClick={() =>
-                            setShowCurrentPassword(
-                              (current) => !current,
-                            )
+                            setShowCurrentPassword((current) => !current)
                           }
                           disabled={updatingPassword}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          aria-label={
+                            showCurrentPassword
+                              ? "Hide current password"
+                              : "Show current password"
+                          }
+                          className="absolute right-1.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-muted transition hover:bg-surface-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          {showCurrentPassword ? "Hide" : "Show"}
+                          {showCurrentPassword ? (
+                            <EyeOffIcon className="h-4 w-4" />
+                          ) : (
+                            <EyeIcon className="h-4 w-4" />
+                          )}
                         </button>
                       </div>
                     </div>
@@ -482,7 +551,7 @@ export default function SettingsPage() {
                     <div>
                       <label
                         htmlFor="new-password"
-                        className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                        className="mb-1.5 block text-sm font-medium text-foreground"
                       >
                         New password
                       </label>
@@ -497,27 +566,33 @@ export default function SettingsPage() {
                           }
                           autoComplete="new-password"
                           disabled={updatingPassword}
-                          className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 pr-20 text-sm text-slate-900 outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-slate-400 dark:focus:ring-slate-700"
                           placeholder="Enter new password"
+                          className="min-h-11 w-full rounded-xl border border-border-strong bg-surface py-2.5 pl-3.5 pr-11 text-sm text-foreground placeholder:text-muted transition focus:border-accent disabled:cursor-not-allowed disabled:opacity-60"
                         />
 
                         <button
                           type="button"
                           onClick={() =>
-                            setShowNewPassword(
-                              (current) => !current,
-                            )
+                            setShowNewPassword((current) => !current)
                           }
                           disabled={updatingPassword}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          aria-label={
+                            showNewPassword
+                              ? "Hide new password"
+                              : "Show new password"
+                          }
+                          className="absolute right-1.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-muted transition hover:bg-surface-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          {showNewPassword ? "Hide" : "Show"}
+                          {showNewPassword ? (
+                            <EyeOffIcon className="h-4 w-4" />
+                          ) : (
+                            <EyeIcon className="h-4 w-4" />
+                          )}
                         </button>
                       </div>
 
-                      <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                        Your new password must be at least 6 characters
-                        long.
+                      <p className="mt-1.5 text-xs text-muted">
+                        Your new password must be at least 6 characters long.
                       </p>
                     </div>
 
@@ -525,7 +600,7 @@ export default function SettingsPage() {
                     <div>
                       <label
                         htmlFor="confirm-password"
-                        className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+                        className="mb-1.5 block text-sm font-medium text-foreground"
                       >
                         Confirm new password
                       </label>
@@ -533,41 +608,46 @@ export default function SettingsPage() {
                       <div className="relative">
                         <input
                           id="confirm-password"
-                          type={
-                            showConfirmPassword ? "text" : "password"
-                          }
+                          type={showConfirmPassword ? "text" : "password"}
                           value={confirmPassword}
                           onChange={(event) =>
                             setConfirmPassword(event.target.value)
                           }
                           autoComplete="new-password"
                           disabled={updatingPassword}
-                          className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 pr-20 text-sm text-slate-900 outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-slate-400 dark:focus:ring-slate-700"
                           placeholder="Confirm new password"
+                          className="min-h-11 w-full rounded-xl border border-border-strong bg-surface py-2.5 pl-3.5 pr-11 text-sm text-foreground placeholder:text-muted transition focus:border-accent disabled:cursor-not-allowed disabled:opacity-60"
                         />
 
                         <button
                           type="button"
                           onClick={() =>
-                            setShowConfirmPassword(
-                              (current) => !current,
-                            )
+                            setShowConfirmPassword((current) => !current)
                           }
                           disabled={updatingPassword}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          aria-label={
+                            showConfirmPassword
+                              ? "Hide confirmed password"
+                              : "Show confirmed password"
+                          }
+                          className="absolute right-1.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-muted transition hover:bg-surface-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          {showConfirmPassword ? "Hide" : "Show"}
+                          {showConfirmPassword ? (
+                            <EyeOffIcon className="h-4 w-4" />
+                          ) : (
+                            <EyeIcon className="h-4 w-4" />
+                          )}
                         </button>
                       </div>
                     </div>
 
                     {/* Actions */}
-                    <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:justify-end">
+                    <div className="flex flex-col gap-2.5 pt-1 sm:flex-row sm:justify-end">
                       <button
                         type="button"
                         onClick={closePasswordForm}
                         disabled={updatingPassword}
-                        className="inline-flex min-h-10 items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        className="inline-flex min-h-10 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         Cancel
                       </button>
@@ -575,7 +655,7 @@ export default function SettingsPage() {
                       <button
                         type="submit"
                         disabled={updatingPassword}
-                        className="inline-flex min-h-10 items-center justify-center rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-200"
+                        className="inline-flex min-h-10 items-center justify-center rounded-xl bg-brand px-4 py-2 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         {updatingPassword
                           ? "Updating password..."
@@ -587,37 +667,39 @@ export default function SettingsPage() {
               </div>
 
               {/* Sessions */}
-              <div className="flex items-start gap-4 px-5 py-5 sm:px-6">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-lg dark:bg-slate-800">
-                  🛡️
+              <div className="flex flex-col gap-3 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                    <ShieldCheckIcon className="h-5 w-5" />
+                  </div>
+
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Active session
+                    </h3>
+                    <p className="mt-1 text-sm text-muted">
+                      You are currently signed in to Academic on this device.
+                      Session management will be expanded later.
+                    </p>
+                  </div>
                 </div>
 
-                <div>
-                  <h3 className="font-medium text-slate-900 dark:text-white">
-                    Active session
-                  </h3>
-
-                  <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
-                    You are currently signed in to Academic on this device.
-                    Session management will be expanded later.
-                  </p>
-                </div>
+                <StatusBadge variant="active" label="Signed in" size="sm" />
               </div>
             </div>
-          </section>
+          </Card>
 
           {/* Notifications */}
-          <section className="rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
-            <div className="border-b border-slate-200 px-5 py-5 dark:border-slate-700 sm:px-6">
-              <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-                Notifications
-              </p>
-
-              <h2 className="mt-1 text-xl font-semibold text-slate-950 dark:text-white">
-                Notification preferences
-              </h2>
-
-              <p className="mt-1 text-sm leading-6 text-slate-600 dark:text-slate-400">
+          <Card padding="none" className="overflow-hidden">
+            <div className="border-b border-border px-5 py-5 sm:px-6">
+              <div className="flex items-center gap-2">
+                <BellIcon className="h-4 w-4 text-muted" />
+                <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                  Notifications
+                </p>
+              </div>
+              <CardTitle className="mt-1">Notification preferences</CardTitle>
+              <p className="mt-1 text-sm text-muted">
                 Choose which academic events you want Academic to prepare
                 notifications for.
               </p>
@@ -625,18 +707,17 @@ export default function SettingsPage() {
 
             <div className="space-y-3 p-5 sm:p-6">
               {/* Attendance alerts */}
-              <div className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/60 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-start gap-4">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-lg shadow-sm dark:bg-slate-900">
-                    📊
+              <div className="flex flex-col gap-4 rounded-xl border border-border bg-surface-muted/40 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface text-foreground">
+                    <BarChartIcon className="h-5 w-5" />
                   </div>
 
                   <div>
-                    <h3 className="font-medium text-slate-900 dark:text-white">
+                    <h3 className="text-sm font-semibold text-foreground">
                       Attendance alerts
                     </h3>
-
-                    <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
+                    <p className="mt-1 text-sm text-muted">
                       Get notified when attendance needs attention.
                     </p>
                   </div>
@@ -648,35 +729,32 @@ export default function SettingsPage() {
                   aria-checked={notifications.attendance}
                   aria-label="Toggle attendance alerts"
                   onClick={() => toggleNotification("attendance")}
-                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900 ${
-                    notifications.attendance
-                      ? "bg-slate-900 dark:bg-white"
-                      : "bg-slate-300 dark:bg-slate-600"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition ${
+                    notifications.attendance ? "bg-brand" : "bg-border-strong"
                   }`}
                 >
                   <span
-                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform dark:bg-slate-900 ${
+                    className={`inline-block h-5 w-5 rounded-full shadow-xs transition-transform ${
                       notifications.attendance
-                        ? "translate-x-6"
-                        : "translate-x-1"
+                        ? "translate-x-6 bg-brand-foreground"
+                        : "translate-x-1 bg-surface"
                     }`}
                   />
                 </button>
               </div>
 
               {/* Class reminders */}
-              <div className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/60 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-start gap-4">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-lg shadow-sm dark:bg-slate-900">
-                    📅
+              <div className="flex flex-col gap-4 rounded-xl border border-border bg-surface-muted/40 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface text-foreground">
+                    <CalendarIcon className="h-5 w-5" />
                   </div>
 
                   <div>
-                    <h3 className="font-medium text-slate-900 dark:text-white">
+                    <h3 className="text-sm font-semibold text-foreground">
                       Class reminders
                     </h3>
-
-                    <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
+                    <p className="mt-1 text-sm text-muted">
                       Receive reminders about upcoming classes.
                     </p>
                   </div>
@@ -688,35 +766,32 @@ export default function SettingsPage() {
                   aria-checked={notifications.classes}
                   aria-label="Toggle class reminders"
                   onClick={() => toggleNotification("classes")}
-                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900 ${
-                    notifications.classes
-                      ? "bg-slate-900 dark:bg-white"
-                      : "bg-slate-300 dark:bg-slate-600"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition ${
+                    notifications.classes ? "bg-brand" : "bg-border-strong"
                   }`}
                 >
                   <span
-                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform dark:bg-slate-900 ${
+                    className={`inline-block h-5 w-5 rounded-full shadow-xs transition-transform ${
                       notifications.classes
-                        ? "translate-x-6"
-                        : "translate-x-1"
+                        ? "translate-x-6 bg-brand-foreground"
+                        : "translate-x-1 bg-surface"
                     }`}
                   />
                 </button>
               </div>
 
               {/* Academic updates */}
-              <div className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/60 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-start gap-4">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-lg shadow-sm dark:bg-slate-900">
-                    🎓
+              <div className="flex flex-col gap-4 rounded-xl border border-border bg-surface-muted/40 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface text-foreground">
+                    <AcademicCapIcon className="h-5 w-5" />
                   </div>
 
                   <div>
-                    <h3 className="font-medium text-slate-900 dark:text-white">
+                    <h3 className="text-sm font-semibold text-foreground">
                       Academic updates
                     </h3>
-
-                    <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
+                    <p className="mt-1 text-sm text-muted">
                       Receive important updates related to your academic
                       workspace.
                     </p>
@@ -729,108 +804,106 @@ export default function SettingsPage() {
                   aria-checked={notifications.academic}
                   aria-label="Toggle academic updates"
                   onClick={() => toggleNotification("academic")}
-                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900 ${
-                    notifications.academic
-                      ? "bg-slate-900 dark:bg-white"
-                      : "bg-slate-300 dark:bg-slate-600"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition ${
+                    notifications.academic ? "bg-brand" : "bg-border-strong"
                   }`}
                 >
                   <span
-                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform dark:bg-slate-900 ${
+                    className={`inline-block h-5 w-5 rounded-full shadow-xs transition-transform ${
                       notifications.academic
-                        ? "translate-x-6"
-                        : "translate-x-1"
+                        ? "translate-x-6 bg-brand-foreground"
+                        : "translate-x-1 bg-surface"
                     }`}
                   />
                 </button>
               </div>
 
-              <p className="pt-2 text-xs leading-5 text-slate-400 dark:text-slate-500">
+              <p className="pt-1 text-xs leading-5 text-muted">
                 Notification delivery will be connected in a future version.
                 Your preferences are currently saved on this device.
               </p>
             </div>
-          </section>
+          </Card>
 
           {/* Academic preferences */}
-          <section className="rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
-            <div className="border-b border-slate-200 px-5 py-5 dark:border-slate-700 sm:px-6">
-              <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
+          <Card padding="none" className="overflow-hidden">
+            <div className="border-b border-border px-5 py-5 sm:px-6">
+              <p className="text-xs font-medium uppercase tracking-wider text-muted">
                 Academic
               </p>
-
-              <h2 className="mt-1 text-xl font-semibold text-slate-950 dark:text-white">
-                Academic preferences
-              </h2>
-
-              <p className="mt-1 text-sm leading-6 text-slate-600 dark:text-slate-400">
+              <CardTitle className="mt-1">Academic preferences</CardTitle>
+              <p className="mt-1 text-sm text-muted">
                 Preferences for how your academic workspace behaves.
               </p>
             </div>
 
-            <div className="divide-y divide-slate-200 dark:divide-slate-700">
-              {/* Active semester */}
-              <div className="flex flex-col gap-3 px-5 py-5 sm:px-6">
-                <h3 className="font-medium text-slate-900 dark:text-white">
-                  Active semester
-                </h3>
+            <div className="divide-y divide-border">
+              <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                    <CalendarIcon className="h-5 w-5" />
+                  </div>
 
-                <p className="text-sm leading-6 text-slate-500 dark:text-slate-400">
-                  Your active semester is currently managed from the Semester
-                  section.
-                </p>
-
-                <div>
-                  <Link
-                    href="/semester"
-                    className="inline-flex min-h-10 items-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                  >
-                    Manage semesters
-                  </Link>
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Active semester
+                    </h3>
+                    <p className="mt-1 text-sm text-muted">
+                      Your active semester is currently managed from the
+                      Semester section.
+                    </p>
+                  </div>
                 </div>
+
+                <Link
+                  href="/semester"
+                  className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
+                >
+                  Manage semesters
+                </Link>
               </div>
 
-              {/* Courses */}
-              <div className="flex flex-col gap-3 px-5 py-5 sm:px-6">
-                <h3 className="font-medium text-slate-900 dark:text-white">
-                  Courses
-                </h3>
+              <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+                    <BookOpenIcon className="h-5 w-5" />
+                  </div>
 
-                <p className="text-sm leading-6 text-slate-500 dark:text-slate-400">
-                  Manage your courses and course-related academic data from
-                  the Courses section.
-                </p>
-
-                <div>
-                  <Link
-                    href="/courses"
-                    className="inline-flex min-h-10 items-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                  >
-                    Manage courses
-                  </Link>
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Courses
+                    </h3>
+                    <p className="mt-1 text-sm text-muted">
+                      Manage your courses and course-related academic data from
+                      the Courses section.
+                    </p>
+                  </div>
                 </div>
+
+                <Link
+                  href="/courses"
+                  className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
+                >
+                  Manage courses
+                </Link>
               </div>
             </div>
-          </section>
+          </Card>
 
           {/* Sign out */}
-          <section className="rounded-2xl border border-red-200 bg-white shadow-sm dark:border-red-900/60 dark:bg-slate-900">
-            <div className="border-b border-red-100 px-5 py-5 dark:border-red-900/40 sm:px-6">
-              <p className="text-sm font-medium text-red-600 dark:text-red-400">
+          <Card variant="danger" padding="none" className="overflow-hidden">
+            <div className="border-b border-red-500/20 px-5 py-5 sm:px-6">
+              <p className="text-xs font-medium uppercase tracking-wider text-danger">
                 Account access
               </p>
-
-              <h2 className="mt-1 text-xl font-semibold text-slate-950 dark:text-white">
-                Sign out
-              </h2>
-
-              <p className="mt-1 text-sm leading-6 text-slate-600 dark:text-slate-400">
+              <CardTitle className="mt-1">Sign out</CardTitle>
+              <p className="mt-1 text-sm text-muted">
                 Sign out of your Academic account on this device.
               </p>
             </div>
 
             <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-              <p className="text-sm text-slate-500 dark:text-slate-400">
+              <p className="text-sm text-muted">
                 You can sign in again at any time using your existing account.
               </p>
 
@@ -838,19 +911,19 @@ export default function SettingsPage() {
                 type="button"
                 onClick={handleSignOut}
                 disabled={signingOut}
-                className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {signingOut ? "Signing out..." : "Sign out"}
+                <LogOutIcon className="h-4 w-4" />
+                <span>{signingOut ? "Signing out..." : "Sign out"}</span>
               </button>
             </div>
-          </section>
+          </Card>
 
-          {/* Footer note */}
-          <div className="pb-4 text-center text-xs text-slate-400 dark:text-slate-500">
+          <p className="pb-2 text-center text-xs text-muted">
             Academic settings
-          </div>
+          </p>
         </div>
-      </div>
+      </PageContainer>
     </main>
   );
 }

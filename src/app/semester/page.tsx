@@ -1,13 +1,32 @@
-   "use client";
+"use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import AlertBanner, {
+  type AlertBannerVariant,
+} from "@/app/components/ui/AlertBanner";
+import { Card, CardHeader, CardTitle } from "@/app/components/ui/Card";
+import ConfirmDialog from "@/app/components/ui/ConfirmDialog";
+import {
+  ArrowLeftIcon,
+  BookOpenIcon,
+  CalendarIcon,
+  DownloadIcon,
+  PencilIcon,
+  PlusIcon,
+  XIcon,
+} from "@/app/components/ui/Icons";
+import PageContainer from "@/app/components/ui/PageContainer";
+import PageHeader from "@/app/components/ui/PageHeader";
+import { SemesterSkeleton, Skeleton } from "@/app/components/ui/Skeletons";
+import StatusBadge from "@/app/components/ui/StatusBadge";
 import { createClient } from "@/lib/supabase/client";
 import { jsPDF } from "jspdf";
-import type {
-  TimetableEntry,
-  TimetableCourse,
-} from "./timetable-types";
-import TimetableForm from "./TimetableForm";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { TimetableCourse, TimetableEntry } from "./timetable-types";
+import { findExistingTimetableConflicts } from "./timetable-conflicts";
+import TimetableForm, {
+  type TimetableDaySchedule,
+} from "./TimetableForm";
 import TimetableGrid from "./TimetableGrid";
 
 type Semester = {
@@ -31,12 +50,306 @@ type Absence = {
   course_id: string;
 };
 
-type TimetableDaySchedule = {
-  day: number;
-  startTime: string;
-  endTime: string;
-  venue: string;
+function createTimetableEntryId(): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") {
+    return webCrypto.randomUUID();
+  }
+
+  if (webCrypto && typeof webCrypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    webCrypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
+    return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
+  }
+
+  throw new Error("Secure random UUID generation is unavailable.");
+}
+
+function extractTimetableErrorInfo(err: unknown): {
+  name: string;
+  code: string;
+  status?: number;
+  message: string;
+} {
+  if (!err || typeof err !== "object") {
+    return {
+      name: "",
+      code: "",
+      message: typeof err === "string" ? err : "",
+    };
+  }
+
+  const record = err as Record<string, unknown>;
+  return {
+    name: typeof record.name === "string" ? record.name : "",
+    code: typeof record.code === "string" ? record.code : "",
+    status: typeof record.status === "number" ? record.status : undefined,
+    message: typeof record.message === "string" ? record.message : "",
+  };
+}
+
+function isAmbiguousTimetableNetworkError(err: unknown): boolean {
+  const info = extractTimetableErrorInfo(err);
+  const name = info.name.toLowerCase();
+  const code = info.code.toLowerCase();
+  const msg = info.message.toLowerCase();
+
+  return (
+    name.includes("retryablefetch") ||
+    (name === "typeerror" && msg.includes("fetch")) ||
+    code === "request_timeout" ||
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("network request failed") ||
+    msg.includes("load failed") ||
+    msg.includes("fetch failed") ||
+    info.status === 0 ||
+    (typeof info.status === "number" && info.status >= 500 && info.status < 600)
+  );
+}
+
+function validateTimetableSchedules(
+  schedules: TimetableDaySchedule[]
+): string | null {
+  if (schedules.length === 0) {
+    return "Please select at least one day.";
+  }
+
+  const seenDays = new Set<number>();
+
+  for (const schedule of schedules) {
+    if (!Number.isInteger(schedule.day) || schedule.day < 1 || schedule.day > 6) {
+      return "Please select valid class days from Monday to Saturday.";
+    }
+
+    if (seenDays.has(schedule.day)) {
+      return "Duplicate day entries found in the schedule form.";
+    }
+    seenDays.add(schedule.day);
+
+    if (!schedule.startTime || !schedule.endTime) {
+      return "Please provide valid start and end times for all selected days.";
+    }
+
+    if (schedule.endTime <= schedule.startTime) {
+      return "End time must be later than start time for every selected day.";
+    }
+  }
+
+  return null;
+}
+
+type PendingTimetableRowPayload = {
+  id: string;
+  user_id: string;
+  semester_id: string;
+  course_id: string;
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  venue: string | null;
+  notes: string | null;
 };
+
+type PendingTimetableSnapshot = {
+  semester_id: string;
+  course_id: string;
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  venue: string | null;
+  notes: string | null;
+};
+
+type PendingTimetableOperation = {
+  operationId: string;
+  userId: string;
+  semesterId: string;
+  mode: "create" | "edit";
+  editingEntryId: string | null;
+  originalSnapshot: PendingTimetableSnapshot | null;
+  primaryRow: PendingTimetableRowPayload | null;
+  extraRows: PendingTimetableRowPayload[];
+  createdAt: number;
+};
+
+function getPendingOpStorageKey(userId: string): string {
+  return `academic-pending-timetable-op:${userId}`;
+}
+
+function persistPendingTimetableOp(op: PendingTimetableOperation): boolean {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(op);
+  } catch {
+    return false;
+  }
+
+  let persisted = false;
+
+  try {
+    window.localStorage.setItem(getPendingOpStorageKey(op.userId), serialized);
+    persisted = true;
+  } catch {
+    // Storage unavailable or quota exceeded; fall back cleanly.
+  }
+
+  try {
+    window.sessionStorage.setItem(getPendingOpStorageKey(op.userId), serialized);
+    persisted = true;
+  } catch {
+    // Session storage unavailable or quota exceeded.
+  }
+
+  return persisted;
+}
+
+function isValidPendingRowPayload(
+  value: unknown
+): value is PendingTimetableRowPayload {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.id === "string" &&
+    r.id.length > 0 &&
+    typeof r.user_id === "string" &&
+    typeof r.semester_id === "string" &&
+    typeof r.course_id === "string" &&
+    typeof r.day_of_week === "number" &&
+    typeof r.start_time === "string" &&
+    typeof r.end_time === "string"
+  );
+}
+
+function parsePendingTimetableOp(
+  raw: string | null,
+  userId: string,
+  semesterId: string
+): PendingTimetableOperation | null {
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+
+    const op = parsed as Record<string, unknown>;
+    if (
+      typeof op.operationId !== "string" ||
+      op.userId !== userId ||
+      op.semesterId !== semesterId ||
+      (op.mode !== "create" && op.mode !== "edit") ||
+      !Array.isArray(op.extraRows) ||
+      !op.extraRows.every(isValidPendingRowPayload)
+    ) {
+      return null;
+    }
+
+    if (op.mode === "edit") {
+      if (
+        typeof op.editingEntryId !== "string" ||
+        !isValidPendingRowPayload(op.primaryRow)
+      ) {
+        return null;
+      }
+    }
+
+    return parsed as PendingTimetableOperation;
+  } catch {
+    return null;
+  }
+}
+
+function readPendingTimetableOp(
+  userId: string,
+  semesterId: string
+): PendingTimetableOperation | null {
+  const key = getPendingOpStorageKey(userId);
+
+  try {
+    const localRaw = window.localStorage.getItem(key);
+    const parsedLocal = parsePendingTimetableOp(localRaw, userId, semesterId);
+    if (parsedLocal) {
+      return parsedLocal;
+    }
+  } catch {
+    // Ignore storage read restrictions.
+  }
+
+  try {
+    const sessionRaw = window.sessionStorage.getItem(key);
+    const parsedSession = parsePendingTimetableOp(
+      sessionRaw,
+      userId,
+      semesterId
+    );
+    if (parsedSession) {
+      return parsedSession;
+    }
+  } catch {
+    // Ignore session storage read restrictions.
+  }
+
+  return null;
+}
+
+function clearPendingTimetableOp(userId: string): void {
+  const key = getPendingOpStorageKey(userId);
+
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage restrictions.
+  }
+
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore session storage restrictions.
+  }
+}
+
+function normalizeTimeHHMM(value: string): string {
+  return value.slice(0, 5);
+}
+
+function doesDbRowMatchPayload(
+  dbRow: {
+    course_id: string;
+    day_of_week: number;
+    start_time: string;
+    end_time: string;
+    venue: string | null;
+    notes: string | null;
+  },
+  expected: {
+    course_id: string;
+    day_of_week: number;
+    start_time: string;
+    end_time: string;
+    venue: string | null;
+    notes: string | null;
+  }
+): boolean {
+  return (
+    dbRow.course_id === expected.course_id &&
+    dbRow.day_of_week === expected.day_of_week &&
+    normalizeTimeHHMM(dbRow.start_time) ===
+      normalizeTimeHHMM(expected.start_time) &&
+    normalizeTimeHHMM(dbRow.end_time) ===
+      normalizeTimeHHMM(expected.end_time) &&
+    (dbRow.venue ?? null) === (expected.venue ?? null) &&
+    (dbRow.notes ?? null) === (expected.notes ?? null)
+  );
+}
 
 function formatPdfTime(time: string) {
   const [hourText, minuteText] = time.slice(0, 5).split(":");
@@ -99,52 +412,60 @@ function sanitizeFileName(value: string) {
 export default function SemesterPage() {
   const supabase = useMemo(() => createClient(), []);
 
-  const [semester, setSemester] =
-    useState<Semester | null>(null);
+  const [semester, setSemester] = useState<Semester | null>(null);
+  const [semesters, setSemesters] = useState<Semester[]>([]);
+  const [selectedSemester, setSelectedSemester] = useState<Semester | null>(
+    null
+  );
+  const [activeCourses, setActiveCourses] = useState<Course[]>([]);
+  const [selectedCourses, setSelectedCourses] = useState<Course[]>([]);
+  const [selectedAbsences, setSelectedAbsences] = useState<Absence[]>([]);
 
-  const [semesters, setSemesters] =
-    useState<Semester[]>([]);
+  const [timetableEntries, setTimetableEntries] = useState<TimetableEntry[]>(
+    []
+  );
+  const [timetableCourses, setTimetableCourses] = useState<TimetableCourse[]>(
+    []
+  );
+  const [timetableLoading, setTimetableLoading] = useState(false);
 
-  const [selectedSemester, setSelectedSemester] =
-    useState<Semester | null>(null);
-
-  const [activeCourses, setActiveCourses] =
-    useState<Course[]>([]);
-
-  const [selectedCourses, setSelectedCourses] =
-    useState<Course[]>([]);
-
-  const [selectedAbsences, setSelectedAbsences] =
-    useState<Absence[]>([]);
-
-  const [timetableEntries, setTimetableEntries] =
-    useState<TimetableEntry[]>([]);
-
-  const [timetableCourses, setTimetableCourses] =
-    useState<TimetableCourse[]>([]);
-
-  const [timetableLoading, setTimetableLoading] =
-    useState(false);
-
-const [showTimetableForm, setShowTimetableForm] =
-  useState(false);
-
-const [editingTimetableEntry, setEditingTimetableEntry] =
-  useState<TimetableEntry | null>(null);
+  const [showTimetableForm, setShowTimetableForm] = useState(false);
+  const [editingTimetableEntry, setEditingTimetableEntry] =
+    useState<TimetableEntry | null>(null);
 
   const [name, setName] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
 
   const [message, setMessage] = useState("");
+  const [messageVariant, setMessageVariant] =
+    useState<AlertBannerVariant>("info");
   const [loading, setLoading] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
 
   const [editing, setEditing] = useState(false);
   const [creating, setCreating] = useState(false);
   const [viewing, setViewing] = useState(false);
 
-  const [activatingId, setActivatingId] =
-    useState<string | null>(null);
+  const [activatingId, setActivatingId] = useState<string | null>(null);
+  const [endDialogOpen, setEndDialogOpen] = useState(false);
+  const [semesterToActivate, setSemesterToActivate] = useState<Semester | null>(
+    null
+  );
+  const [timetableEntryToDelete, setTimetableEntryToDelete] =
+    useState<TimetableEntry | null>(null);
+  const [deletingTimetableId, setDeletingTimetableId] = useState<string | null>(
+    null
+  );
+  const [pendingOperation, setPendingOperation] =
+    useState<PendingTimetableOperation | null>(null);
+  const [pendingStorageAvailable, setPendingStorageAvailable] = useState(true);
+  const [reconcilingPending, setReconcilingPending] = useState(false);
+
+  function showMessage(text: string, variant: AlertBannerVariant) {
+    setMessageVariant(variant);
+    setMessage(text);
+  }
 
   // =========================================================
   // LOAD TIMETABLE & ACTIVE COURSES
@@ -152,21 +473,18 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
 
   const loadActiveCourses = useCallback(
     async (semesterId: string, userId: string) => {
-      const {
-        data: activeCourseData,
-        error: activeCourseError,
-      } = await supabase
-        .from("courses")
-        .select(
-          "id, name, code, instructor, max_absences"
-        )
-        .eq("user_id", userId)
-        .eq("semester_id", semesterId)
-        .order("name");
+      const { data: activeCourseData, error: activeCourseError } =
+        await supabase
+          .from("courses")
+          .select("id, name, code, instructor, max_absences")
+          .eq("user_id", userId)
+          .eq("semester_id", semesterId)
+          .order("name");
 
       if (activeCourseError) {
-        setMessage(
-          `Failed to load current semester courses: ${activeCourseError.message}`
+        showMessage(
+          `Failed to load current semester courses: ${activeCourseError.message}`,
+          "error"
         );
         setActiveCourses([]);
         return false;
@@ -182,19 +500,19 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     async (semesterId: string) => {
       setTimetableLoading(true);
 
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
 
-      if (!user) {
-        setTimetableLoading(false);
-        return;
-      }
+        if (!user) {
+          return;
+        }
 
-      const { data, error } = await supabase
-        .from("timetable_entries")
-        .select(
-          `
+        const { data, error } = await supabase
+          .from("timetable_entries")
+          .select(
+            `
           id,
           user_id,
           semester_id,
@@ -212,119 +530,336 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
             instructor
           )
         `
-        )
-        .eq("user_id", user.id)
-        .eq("semester_id", semesterId)
-        .order("day_of_week")
-        .order("start_time");
-
-      if (error) {
-        setMessage(
-          `Failed to load timetable: ${error.message}`
-        );
-        setTimetableLoading(false);
-        return;
-      }
-
-      const entries: TimetableEntry[] = [];
-      const courses: TimetableCourse[] = [];
-
-      for (const item of data ?? []) {
-        const course = item.courses as
-          | TimetableCourse
-          | TimetableCourse[]
-          | null;
-
-        const normalizedCourse = Array.isArray(course)
-          ? course[0]
-          : course;
-
-        entries.push({
-          id: item.id,
-          user_id: item.user_id,
-          semester_id: item.semester_id,
-          course_id: item.course_id,
-          day_of_week: item.day_of_week,
-          start_time: item.start_time,
-          end_time: item.end_time,
-          venue: item.venue,
-          notes: item.notes,
-          created_at: item.created_at,
-        });
-
-        if (
-          normalizedCourse &&
-          !courses.some(
-            (existing) =>
-              existing.id === normalizedCourse.id
           )
-        ) {
-          courses.push(normalizedCourse);
-        }
-      }
+          .eq("user_id", user.id)
+          .eq("semester_id", semesterId)
+          .order("day_of_week")
+          .order("start_time");
 
-      setTimetableEntries(entries);
-      setTimetableCourses(courses);
-      setTimetableLoading(false);
+        if (error) {
+          showMessage(`Failed to load timetable: ${error.message}`, "error");
+          return;
+        }
+
+        const entries: TimetableEntry[] = [];
+        const courses: TimetableCourse[] = [];
+
+        for (const item of data ?? []) {
+          const course = item.courses as
+            | TimetableCourse
+            | TimetableCourse[]
+            | null;
+
+          const normalizedCourse = Array.isArray(course) ? course[0] : course;
+
+          entries.push({
+            id: item.id,
+            user_id: item.user_id,
+            semester_id: item.semester_id,
+            course_id: item.course_id,
+            day_of_week: item.day_of_week,
+            start_time: item.start_time,
+            end_time: item.end_time,
+            venue: item.venue,
+            notes: item.notes,
+            created_at: item.created_at,
+          });
+
+          if (
+            normalizedCourse &&
+            !courses.some((existing) => existing.id === normalizedCourse.id)
+          ) {
+            courses.push(normalizedCourse);
+          }
+        }
+
+        setTimetableEntries(entries);
+        setTimetableCourses(courses);
+      } finally {
+        setTimetableLoading(false);
+      }
     },
     [supabase]
+  );
+
+  const reconcileCommittedTimetableIds = useCallback(
+    async (
+      semesterId: string,
+      userId: string,
+      ids: string[]
+    ): Promise<{ ok: true; existingIds: Set<string> } | { ok: false }> => {
+      if (ids.length === 0) {
+        return { ok: true, existingIds: new Set() };
+      }
+
+      try {
+        const { data, error } = await supabase
+          .from("timetable_entries")
+          .select("id")
+          .eq("user_id", userId)
+          .eq("semester_id", semesterId)
+          .in("id", ids);
+
+        if (error) {
+          return { ok: false };
+        }
+
+        return {
+          ok: true,
+          existingIds: new Set((data ?? []).map((row) => row.id)),
+        };
+      } catch {
+        return { ok: false };
+      }
+    },
+    [supabase]
+  );
+
+  const reconcilePendingOperation = useCallback(
+    async (
+      op: PendingTimetableOperation,
+      trigger: "auto" | "manual"
+    ): Promise<
+      "resolved_committed" | "resolved_absent" | "partial" | "offline"
+    > => {
+      setReconcilingPending(true);
+
+      try {
+        const extraIds = op.extraRows.map((row) => row.id);
+        const extraCheck = await reconcileCommittedTimetableIds(
+          op.semesterId,
+          op.userId,
+          extraIds
+        );
+
+        if (!extraCheck.ok) {
+          if (trigger === "manual") {
+            showMessage(
+              "Still unable to reach the server to verify your pending timetable save. Please check your connection and try again.",
+              "error"
+            );
+          }
+          return "offline";
+        }
+
+        if (op.mode === "create") {
+          if (extraIds.every((id) => extraCheck.existingIds.has(id))) {
+            clearPendingTimetableOp(op.userId);
+            setPendingOperation(null);
+            setShowTimetableForm(false);
+            setEditingTimetableEntry(null);
+            await loadTimetable(op.semesterId);
+            showMessage(
+              "Your previously interrupted timetable save was verified on the server and synced.",
+              "success"
+            );
+            return "resolved_committed";
+          }
+
+          if (extraCheck.existingIds.size === 0) {
+            clearPendingTimetableOp(op.userId);
+            setPendingOperation(null);
+            if (trigger === "manual") {
+              showMessage(
+                "Verified with server: the previous timetable save was not committed. No duplicate classes exist.",
+                "info"
+              );
+            }
+            return "resolved_absent";
+          }
+
+          await loadTimetable(op.semesterId);
+          showMessage(
+            "Some classes from your interrupted save are already on the server. Click Retry pending save to sync all days cleanly.",
+            "error"
+          );
+          return "partial";
+        }
+
+        // Edit mode reconciliation
+        if (!op.editingEntryId) {
+          clearPendingTimetableOp(op.userId);
+          setPendingOperation(null);
+          return "resolved_absent";
+        }
+
+        const { data: primaryDbRow, error: primaryReadError } = await supabase
+          .from("timetable_entries")
+          .select(
+            "id, semester_id, course_id, day_of_week, start_time, end_time, venue, notes"
+          )
+          .eq("id", op.editingEntryId)
+          .eq("user_id", op.userId)
+          .eq("semester_id", op.semesterId)
+          .maybeSingle();
+
+        if (primaryReadError) {
+          if (trigger === "manual") {
+            showMessage(
+              "Still unable to verify your edited timetable class on the server. Please try again.",
+              "error"
+            );
+          }
+          return "offline";
+        }
+
+        if (!primaryDbRow) {
+          if (extraCheck.existingIds.size === 0) {
+            clearPendingTimetableOp(op.userId);
+            setPendingOperation(null);
+            setShowTimetableForm(false);
+            setEditingTimetableEntry(null);
+            await loadTimetable(op.semesterId);
+            showMessage(
+              "The edited timetable class no longer exists on the server.",
+              "error"
+            );
+            return "resolved_absent";
+          }
+
+          await loadTimetable(op.semesterId);
+          showMessage(
+            "The original timetable class was deleted while extra days exist. Please review your timetable.",
+            "error"
+          );
+          return "partial";
+        }
+
+        const primaryMatchesTarget = op.primaryRow
+          ? doesDbRowMatchPayload(primaryDbRow, op.primaryRow)
+          : false;
+        const primaryMatchesOriginal = op.originalSnapshot
+          ? doesDbRowMatchPayload(primaryDbRow, op.originalSnapshot)
+          : false;
+        const allExtrasExist =
+          extraIds.length === 0 ||
+          extraIds.every((id) => extraCheck.existingIds.has(id));
+
+        if (primaryMatchesTarget && allExtrasExist) {
+          clearPendingTimetableOp(op.userId);
+          setPendingOperation(null);
+          setShowTimetableForm(false);
+          setEditingTimetableEntry(null);
+          await loadTimetable(op.semesterId);
+          showMessage(
+            "Your previously interrupted timetable update was verified on the server and synced.",
+            "success"
+          );
+          return "resolved_committed";
+        }
+
+        if (primaryMatchesOriginal && extraCheck.existingIds.size === 0) {
+          clearPendingTimetableOp(op.userId);
+          setPendingOperation(null);
+          if (trigger === "manual") {
+            showMessage(
+              "Verified with server: your previous edit did not take effect. You can safely retry saving.",
+              "info"
+            );
+          }
+          return "resolved_absent";
+        }
+
+        await loadTimetable(op.semesterId);
+        showMessage(
+          "Your timetable edit is partially saved on the server. Click Retry pending save to finish or Restore original class to revert.",
+          "error"
+        );
+        return "partial";
+      } catch {
+        if (trigger === "manual") {
+          showMessage(
+            "Unable to verify your pending timetable save due to a connection error. Please try again.",
+            "error"
+          );
+        }
+        return "offline";
+      } finally {
+        setReconcilingPending(false);
+      }
+    },
+    [supabase, loadTimetable, reconcileCommittedTimetableIds]
   );
 
   // =========================================================
   // LOAD ALL SEMESTERS
   // =========================================================
 
-  const loadSemesters = useCallback(async () => {
-    setMessage("");
+  const loadSemesters = useCallback(
+    async (preserveMessage = false) => {
+      if (!preserveMessage) {
+        setMessage("");
+      }
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-    if (!user) {
-      setMessage("You are not logged in.");
-      return;
+      if (!user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from("semesters")
+        .select("id, name, start_date, end_date, is_active")
+        .eq("user_id", user.id)
+        .order("start_date", {
+          ascending: false,
+          nullsFirst: false,
+        });
+
+      if (error) {
+        showMessage(error.message, "error");
+        return;
+      }
+
+      const semesterList = data ?? [];
+      setSemesters(semesterList);
+
+      const activeSemester =
+        semesterList.find((item) => item.is_active) ?? null;
+
+      setSemester(activeSemester);
+
+      if (activeSemester) {
+        const storedPendingOp = readPendingTimetableOp(
+          user.id,
+          activeSemester.id
+        );
+
+        let loadNeeded = true;
+        if (storedPendingOp) {
+          setPendingOperation(storedPendingOp);
+          const reconOutcome = await reconcilePendingOperation(
+            storedPendingOp,
+            "auto"
+          );
+          if (
+            reconOutcome === "resolved_committed" ||
+            reconOutcome === "partial"
+          ) {
+            loadNeeded = false;
+          }
+        } else {
+          setPendingOperation(null);
+        }
+
+        if (loadNeeded) {
+          await loadTimetable(activeSemester.id);
+        }
+        await loadActiveCourses(activeSemester.id, user.id);
+      } else {
+        setPendingOperation(null);
+        setTimetableEntries([]);
+        setTimetableCourses([]);
+        setActiveCourses([]);
+      }
+    } finally {
+      setInitialLoading(false);
     }
-
-    const {
-      data,
-      error,
-    } = await supabase
-      .from("semesters")
-      .select(
-        "id, name, start_date, end_date, is_active"
-      )
-      .eq("user_id", user.id)
-      .order("start_date", {
-        ascending: false,
-        nullsFirst: false,
-      });
-
-    if (error) {
-      setMessage(error.message);
-      return;
-    }
-
-    const semesterList = data ?? [];
-
-    setSemesters(semesterList);
-
-    const activeSemester =
-      semesterList.find(
-        (item) => item.is_active
-      ) ?? null;
-
-    setSemester(activeSemester);
-
-    if (activeSemester) {
-      await loadTimetable(activeSemester.id);
-      await loadActiveCourses(activeSemester.id, user.id);
-    } else {
-      setTimetableEntries([]);
-      setTimetableCourses([]);
-      setActiveCourses([]);
-    }
-  }, [supabase, loadTimetable, loadActiveCourses]);
+  }, [supabase, loadTimetable, loadActiveCourses, reconcilePendingOperation]);
 
   useEffect(() => {
     let cancelled = false;
@@ -340,55 +875,384 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     };
   }, [loadSemesters]);
 
+  useEffect(() => {
+    if (!pendingOperation) {
+      return;
+    }
+
+    function handleOnline() {
+      if (pendingOperation) {
+        void reconcilePendingOperation(pendingOperation, "auto");
+      }
+    }
+
+    window.addEventListener("online", handleOnline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [pendingOperation, reconcilePendingOperation]);
+
   // =========================================================
   // TIMETABLE CRUD
   // =========================================================
 
-  async function addTimetableEntry(
-    semesterId: string,
-    courseId: string,
-    dayOfWeek: number,
-    startTime: string,
-    endTime: string,
-    venue: string,
-    notes: string
-  ) {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+  async function executePendingCreateOp(op: PendingTimetableOperation) {
+    const batchIds = op.extraRows.map((row) => row.id);
 
-    if (!user) {
-      setMessage("You are not logged in.");
+    try {
+      const { data, error } = await supabase
+        .from("timetable_entries")
+        .upsert(op.extraRows, { onConflict: "id" })
+        .select("id");
+
+      if (error) {
+        if (isAmbiguousTimetableNetworkError(error)) {
+          const outcome = await reconcilePendingOperation(op, "manual");
+          if (outcome === "offline") {
+            showMessage(
+              pendingStorageAvailable
+                ? "Unable to confirm whether your timetable classes were saved due to a connection error. Your pending operation is locked and saved locally so retrying cannot create duplicates."
+                : "Unable to confirm whether your timetable classes were saved due to a connection error, and browser storage is unavailable. Keep this tab open and retry when connected to reconcile safely without duplicates.",
+              "error"
+            );
+          }
+          return outcome === "resolved_committed";
+        }
+
+        clearPendingTimetableOp(op.userId);
+        setPendingOperation(null);
+        showMessage(`Failed to add timetable entries: ${error.message}`, "error");
+        return false;
+      }
+
+      if (!data || data.length !== op.extraRows.length) {
+        await loadTimetable(op.semesterId);
+        showMessage(
+          "Not all timetable classes were confirmed saved. Please retry pending save to sync cleanly.",
+          "error"
+        );
+        return false;
+      }
+
+      clearPendingTimetableOp(op.userId);
+      setPendingOperation(null);
+      setShowTimetableForm(false);
+      setEditingTimetableEntry(null);
+      await loadTimetable(op.semesterId);
+      showMessage("Class added to timetable successfully.", "success");
+      return true;
+    } catch (caughtError) {
+      if (isAmbiguousTimetableNetworkError(caughtError)) {
+        const outcome = await reconcilePendingOperation(op, "manual");
+        if (outcome === "offline") {
+          showMessage(
+            pendingStorageAvailable
+              ? "Unable to confirm whether your timetable classes were saved due to a connection error. Your pending operation is locked and saved locally so retrying cannot create duplicates."
+              : "Unable to confirm whether your timetable classes were saved due to a connection error, and browser storage is unavailable. Keep this tab open and retry when connected to reconcile safely without duplicates.",
+            "error"
+          );
+        }
+        return outcome === "resolved_committed";
+      }
+
+      const info = extractTimetableErrorInfo(caughtError);
+      const recon = await reconcileCommittedTimetableIds(
+        op.semesterId,
+        op.userId,
+        batchIds
+      );
+      if (recon.ok && recon.existingIds.size === 0) {
+        clearPendingTimetableOp(op.userId);
+        setPendingOperation(null);
+      }
+      showMessage(
+        `Failed to add timetable entries: ${info.message || "Unexpected error."}`,
+        "error"
+      );
+      return false;
+    }
+  }
+
+  async function executePendingEditOp(op: PendingTimetableOperation) {
+    if (!op.editingEntryId || !op.primaryRow) {
+      clearPendingTimetableOp(op.userId);
+      setPendingOperation(null);
       return false;
     }
 
-    if (endTime <= startTime) {
-      setMessage("End time must be later than start time.");
-      return false;
-    }
+    // Step 1: Update existing row ID cleanly and verify row exists.
+    try {
+      const { data: updatedRow, error: updateError } = await supabase
+        .from("timetable_entries")
+        .update({
+          semester_id: op.primaryRow.semester_id,
+          course_id: op.primaryRow.course_id,
+          day_of_week: op.primaryRow.day_of_week,
+          start_time: op.primaryRow.start_time,
+          end_time: op.primaryRow.end_time,
+          venue: op.primaryRow.venue,
+          notes: op.primaryRow.notes,
+        })
+        .eq("id", op.editingEntryId)
+        .eq("user_id", op.userId)
+        .eq("semester_id", op.semesterId)
+        .select("id")
+        .maybeSingle();
 
-    const { error } = await supabase
-      .from("timetable_entries")
-      .insert({
-        user_id: user.id,
-        semester_id: semesterId,
-        course_id: courseId,
-        day_of_week: dayOfWeek,
-        start_time: startTime,
-        end_time: endTime,
-        venue: venue.trim() || null,
-        notes: notes.trim() || null,
-      });
+      if (updateError) {
+        if (isAmbiguousTimetableNetworkError(updateError)) {
+          const outcome = await reconcilePendingOperation(op, "manual");
+          return outcome === "resolved_committed";
+        }
 
-    if (error) {
-      setMessage(
-        `Failed to add timetable entry: ${error.message}`
+        clearPendingTimetableOp(op.userId);
+        setPendingOperation(null);
+        showMessage(
+          `Failed to update timetable entry: ${updateError.message}`,
+          "error"
+        );
+        return false;
+      }
+
+      if (!updatedRow) {
+        clearPendingTimetableOp(op.userId);
+        setPendingOperation(null);
+        setShowTimetableForm(false);
+        setEditingTimetableEntry(null);
+        await loadTimetable(op.semesterId);
+        showMessage(
+          "This timetable class no longer exists and could not be updated.",
+          "error"
+        );
+        return false;
+      }
+    } catch (caughtError) {
+      if (isAmbiguousTimetableNetworkError(caughtError)) {
+        const outcome = await reconcilePendingOperation(op, "manual");
+        return outcome === "resolved_committed";
+      }
+
+      const info = extractTimetableErrorInfo(caughtError);
+      showMessage(
+        `Failed to update timetable entry: ${info.message || "Unexpected error."}`,
+        "error"
       );
       return false;
     }
 
-    await loadTimetable(semesterId);
-    return true;
+    if (op.extraRows.length === 0) {
+      clearPendingTimetableOp(op.userId);
+      setPendingOperation(null);
+      setShowTimetableForm(false);
+      setEditingTimetableEntry(null);
+      await loadTimetable(op.semesterId);
+      showMessage("Timetable class updated successfully.", "success");
+      return true;
+    }
+
+    // Step 2: Atomically upsert extra days using persisted client UUIDs.
+    const extraIds = op.extraRows.map((row) => row.id);
+    let step2FailureMessage = "";
+    let step2Ambiguous = false;
+
+    try {
+      const { data: extraData, error: extraError } = await supabase
+        .from("timetable_entries")
+        .upsert(op.extraRows, { onConflict: "id" })
+        .select("id");
+
+      if (!extraError && extraData && extraData.length === op.extraRows.length) {
+        clearPendingTimetableOp(op.userId);
+        setPendingOperation(null);
+        setShowTimetableForm(false);
+        setEditingTimetableEntry(null);
+        await loadTimetable(op.semesterId);
+        showMessage("Timetable class updated successfully.", "success");
+        return true;
+      }
+
+      if (extraError) {
+        step2Ambiguous = isAmbiguousTimetableNetworkError(extraError);
+        step2FailureMessage = extraError.message;
+      } else {
+        step2FailureMessage =
+          "Not all additional class days were confirmed saved.";
+      }
+    } catch (caughtError) {
+      step2Ambiguous = isAmbiguousTimetableNetworkError(caughtError);
+      const info = extractTimetableErrorInfo(caughtError);
+      step2FailureMessage = info.message || "Connection error.";
+    }
+
+    if (step2Ambiguous) {
+      const recon = await reconcileCommittedTimetableIds(
+        op.semesterId,
+        op.userId,
+        extraIds
+      );
+
+      if (!recon.ok) {
+        showMessage(
+          pendingStorageAvailable
+            ? "Your primary class slot may have been updated, and the connection dropped before confirming the additional day(s). Your pending operation stays locked and saved so retrying reconciles cleanly without duplicates."
+            : "Your primary class slot may have been updated, and the connection dropped before confirming the additional day(s), while browser storage is unavailable. Keep this tab open and retry when connected.",
+          "error"
+        );
+        return false;
+      }
+
+      if (extraIds.every((id) => recon.existingIds.has(id))) {
+        clearPendingTimetableOp(op.userId);
+        setPendingOperation(null);
+        setShowTimetableForm(false);
+        setEditingTimetableEntry(null);
+        await loadTimetable(op.semesterId);
+        showMessage("Timetable class updated successfully.", "success");
+        return true;
+      }
+
+      if (recon.existingIds.size > 0) {
+        await loadTimetable(op.semesterId);
+        showMessage(
+          "Your primary class was updated and some additional day(s) are saved. Retry pending save to finish syncing cleanly.",
+          "error"
+        );
+        return false;
+      }
+    }
+
+    // Step 3: Compensating rollback — only executed when Step 2 is verified to have committed 0 extra rows.
+    if (!op.originalSnapshot) {
+      await loadTimetable(op.semesterId);
+      return false;
+    }
+
+    try {
+      const { data: rollbackData, error: rollbackError } = await supabase
+        .from("timetable_entries")
+        .update(op.originalSnapshot)
+        .eq("id", op.editingEntryId)
+        .eq("user_id", op.userId)
+        .eq("semester_id", op.semesterId)
+        .select("id")
+        .maybeSingle();
+
+      await loadTimetable(op.semesterId);
+
+      if (rollbackError || !rollbackData) {
+        showMessage(
+          `Your original class slot was updated, but adding the extra day(s) failed (${step2FailureMessage}) and automatic rollback could not restore the prior slot. Use Retry pending save or Restore original class.`,
+          "error"
+        );
+        return false;
+      }
+
+      clearPendingTimetableOp(op.userId);
+      setPendingOperation(null);
+      showMessage(
+        `Could not add the extra day(s): ${step2FailureMessage}. Your original class schedule was restored unchanged.`,
+        "error"
+      );
+      return false;
+    } catch {
+      showMessage(
+        `Your original class slot was updated, but adding the extra day(s) failed (${step2FailureMessage}) and automatic rollback did not complete due to a connection error. Your pending operation remains saved for retry or restoration.`,
+        "error"
+      );
+      return false;
+    }
+  }
+
+  async function retryPendingOperation(op: PendingTimetableOperation) {
+    if (reconcilingPending) {
+      return false;
+    }
+
+    setReconcilingPending(true);
+    setMessage("");
+
+    try {
+      if (op.mode === "create") {
+        return await executePendingCreateOp(op);
+      }
+
+      return await executePendingEditOp(op);
+    } finally {
+      setReconcilingPending(false);
+    }
+  }
+
+  async function restoreOriginalFromPendingEdit(op: PendingTimetableOperation) {
+    if (
+      reconcilingPending ||
+      op.mode !== "edit" ||
+      !op.editingEntryId ||
+      !op.originalSnapshot
+    ) {
+      return;
+    }
+
+    setReconcilingPending(true);
+    setMessage("");
+
+    try {
+      const extraIds = op.extraRows.map((row) => row.id);
+      const recon = await reconcileCommittedTimetableIds(
+        op.semesterId,
+        op.userId,
+        extraIds
+      );
+
+      if (!recon.ok) {
+        showMessage(
+          "Still unable to verify extra day slots on the server before restoring. Check your connection and try again.",
+          "error"
+        );
+        return;
+      }
+
+      if (recon.existingIds.size > 0) {
+        await loadTimetable(op.semesterId);
+        showMessage(
+          "Additional class day(s) already committed on the server. Click Retry pending save to finish syncing without duplicates.",
+          "error"
+        );
+        return;
+      }
+
+      const { data: rollbackData, error: rollbackError } = await supabase
+        .from("timetable_entries")
+        .update(op.originalSnapshot)
+        .eq("id", op.editingEntryId)
+        .eq("user_id", op.userId)
+        .eq("semester_id", op.semesterId)
+        .select("id")
+        .maybeSingle();
+
+      if (rollbackError || !rollbackData) {
+        showMessage(
+          rollbackError
+            ? `Failed to restore original class: ${rollbackError.message}`
+            : "Original class row no longer exists.",
+          "error"
+        );
+        return;
+      }
+
+      clearPendingTimetableOp(op.userId);
+      setPendingOperation(null);
+      setShowTimetableForm(false);
+      setEditingTimetableEntry(null);
+      await loadTimetable(op.semesterId);
+      showMessage("Original class schedule restored unchanged.", "success");
+    } catch {
+      showMessage(
+        "Unable to restore the original class schedule due to a connection error. Please try again.",
+        "error"
+      );
+    } finally {
+      setReconcilingPending(false);
+    }
   }
 
   async function handleAddTimetable(
@@ -397,37 +1261,76 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     notes: string
   ) {
     if (!semester) {
-      setMessage("No active semester found.");
+      showMessage("No active semester found.", "error");
       return false;
     }
 
-    if (schedules.length === 0) {
-      setMessage("Please select at least one day.");
+    if (pendingOperation) {
+      return await retryPendingOperation(pendingOperation);
+    }
+
+    const scheduleError = validateTimetableSchedules(schedules);
+    if (scheduleError) {
+      showMessage(scheduleError, "error");
       return false;
     }
 
     setMessage("");
 
-    for (const schedule of schedules) {
-      const success = await addTimetableEntry(
-        semester.id,
-        courseId,
-        schedule.day,
-        schedule.startTime,
-        schedule.endTime,
-        schedule.venue,
-        notes
-      );
+    let userId: string | null = null;
 
-      if (!success) {
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError || !user) {
+        showMessage("You are not logged in.", "error");
         return false;
       }
+
+      userId = user.id;
+    } catch {
+      showMessage(
+        "Unable to verify your session due to a connection error. Please try again.",
+        "error"
+      );
+      return false;
     }
 
-    setMessage(
-      "Class added to timetable successfully."
+    const trimmedNotes = notes.trim() || null;
+    const rowsToInsert: PendingTimetableRowPayload[] = schedules.map(
+      (schedule) => ({
+        id: schedule.clientId || createTimetableEntryId(),
+        user_id: userId,
+        semester_id: semester.id,
+        course_id: courseId,
+        day_of_week: schedule.day,
+        start_time: schedule.startTime,
+        end_time: schedule.endTime,
+        venue: schedule.venue.trim() || null,
+        notes: trimmedNotes,
+      })
     );
-    return true;
+
+    const newOp: PendingTimetableOperation = {
+      operationId: createTimetableEntryId(),
+      userId,
+      semesterId: semester.id,
+      mode: "create",
+      editingEntryId: null,
+      originalSnapshot: null,
+      primaryRow: null,
+      extraRows: rowsToInsert,
+      createdAt: Date.now(),
+    };
+
+    const persisted = persistPendingTimetableOp(newOp);
+    setPendingStorageAvailable(persisted);
+    setPendingOperation(newOp);
+
+    return await executePendingCreateOp(newOp);
   }
 
   function getDayName(day: number) {
@@ -443,15 +1346,29 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     return names[day] ?? "selected day";
   }
 
-  function handleEditTimetable(
-    entry: TimetableEntry
-  ) {
+  function handleEditTimetable(entry: TimetableEntry) {
+    if (pendingOperation) {
+      showMessage(
+        "Please reconcile or retry your unresolved timetable save before editing another class.",
+        "error"
+      );
+      return;
+    }
+
     setEditingTimetableEntry(entry);
     setShowTimetableForm(true);
     setMessage("");
   }
 
   function handleCancelTimetableForm() {
+    if (pendingOperation) {
+      showMessage(
+        "Cannot dismiss the form while a timetable save is unresolved. Please check server status or retry saving.",
+        "error"
+      );
+      return;
+    }
+
     setShowTimetableForm(false);
     setEditingTimetableEntry(null);
   }
@@ -462,159 +1379,163 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     notes: string
   ) {
     if (!semester) {
-      setMessage("No active semester found.");
+      showMessage("No active semester found.", "error");
       return false;
     }
 
-    if (schedules.length === 0) {
-      setMessage("Please select at least one day.");
+    if (pendingOperation) {
+      return await retryPendingOperation(pendingOperation);
+    }
+
+    const scheduleError = validateTimetableSchedules(schedules);
+    if (scheduleError) {
+      showMessage(scheduleError, "error");
       return false;
     }
 
     setMessage("");
 
-    if (editingTimetableEntry) {
-      const firstSchedule = schedules[0];
+    if (!editingTimetableEntry) {
+      return await handleAddTimetable(courseId, schedules, notes);
+    }
 
-      const updated = await updateTimetableEntry(
-        editingTimetableEntry.id,
-        semester.id,
-        courseId,
-        firstSchedule.day,
-        firstSchedule.startTime,
-        firstSchedule.endTime,
-        firstSchedule.venue,
-        notes
-      );
+    const targetEntry = editingTimetableEntry;
+    const primarySchedule =
+      schedules.find((item) => item.clientId === targetEntry.id) ?? schedules[0];
+    const extraSchedules = schedules.filter((item) => item !== primarySchedule);
 
-      if (!updated) {
+    let userId: string | null = null;
+
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError || !user) {
+        showMessage("You are not logged in.", "error");
         return false;
       }
 
-      for (const schedule of schedules.slice(1)) {
-        const success = await addTimetableEntry(
-          semester.id,
-          courseId,
-          schedule.day,
-          schedule.startTime,
-          schedule.endTime,
-          schedule.venue,
-          notes
-        );
-
-        if (!success) {
-          return false;
-        }
-      }
-
-      setMessage(
-        "Timetable class updated successfully."
+      userId = user.id;
+    } catch {
+      showMessage(
+        "Unable to verify your session due to a connection error. Please try again.",
+        "error"
       );
-      return true;
+      return false;
     }
 
-    return await handleAddTimetable(
-      courseId,
-      schedules,
-      notes
+    const trimmedNotes = notes.trim() || null;
+    const originalSnapshot: PendingTimetableSnapshot = {
+      semester_id: targetEntry.semester_id,
+      course_id: targetEntry.course_id,
+      day_of_week: targetEntry.day_of_week,
+      start_time: targetEntry.start_time,
+      end_time: targetEntry.end_time,
+      venue: targetEntry.venue,
+      notes: targetEntry.notes,
+    };
+    const primaryRow: PendingTimetableRowPayload = {
+      id: targetEntry.id,
+      user_id: userId,
+      semester_id: semester.id,
+      course_id: courseId,
+      day_of_week: primarySchedule.day,
+      start_time: primarySchedule.startTime,
+      end_time: primarySchedule.endTime,
+      venue: primarySchedule.venue.trim() || null,
+      notes: trimmedNotes,
+    };
+    const extraRows: PendingTimetableRowPayload[] = extraSchedules.map(
+      (schedule) => ({
+        id: schedule.clientId || createTimetableEntryId(),
+        user_id: userId,
+        semester_id: semester.id,
+        course_id: courseId,
+        day_of_week: schedule.day,
+        start_time: schedule.startTime,
+        end_time: schedule.endTime,
+        venue: schedule.venue.trim() || null,
+        notes: trimmedNotes,
+      })
     );
+
+    const newOp: PendingTimetableOperation = {
+      operationId: createTimetableEntryId(),
+      userId,
+      semesterId: semester.id,
+      mode: "edit",
+      editingEntryId: targetEntry.id,
+      originalSnapshot,
+      primaryRow,
+      extraRows,
+      createdAt: Date.now(),
+    };
+
+    const persisted = persistPendingTimetableOp(newOp);
+    setPendingStorageAvailable(persisted);
+    setPendingOperation(newOp);
+
+    return await executePendingEditOp(newOp);
   }
 
-  async function handleDeleteTimetable(
-    entry: TimetableEntry
-  ) {
+  function requestDeleteTimetable(entry: TimetableEntry) {
     if (!semester) {
-      setMessage("No active semester found.");
+      showMessage("No active semester found.", "error");
       return;
     }
 
-    const course = timetableCourses.find(
-      (item) => item.id === entry.course_id
-    );
-
-    const confirmed = window.confirm(
-      `Delete "${course?.name ?? "this class"}" from the ${getDayName(
-        entry.day_of_week
-      )} timetable?\n\nThis cannot be undone.`
-    );
-
-    if (!confirmed) {
+    if (pendingOperation) {
+      showMessage(
+        "Please reconcile or retry your unresolved timetable save before deleting classes.",
+        "error"
+      );
       return;
     }
 
+    setTimetableEntryToDelete(entry);
+  }
+
+  async function confirmDeleteTimetable() {
+    if (!timetableEntryToDelete || deletingTimetableId !== null) {
+      return;
+    }
+
+    if (!semester) {
+      showMessage("No active semester found.", "error");
+      setTimetableEntryToDelete(null);
+      return;
+    }
+
+    const entry = timetableEntryToDelete;
+    setDeletingTimetableId(entry.id);
     setMessage("");
 
-    const success = await deleteTimetableEntry(
-      entry.id,
-      semester.id
-    );
+    try {
+      const success = await deleteTimetableEntry(entry.id, semester.id);
 
-    if (success) {
-      setMessage(
-        "Timetable class deleted successfully."
-      );
+      if (success) {
+        if (editingTimetableEntry?.id === entry.id) {
+          setShowTimetableForm(false);
+          setEditingTimetableEntry(null);
+        }
+
+        showMessage("Timetable class deleted successfully.", "success");
+      }
+    } finally {
+      setDeletingTimetableId(null);
+      setTimetableEntryToDelete(null);
     }
   }
 
-  async function updateTimetableEntry(
-    entryId: string,
-    semesterId: string,
-    courseId: string,
-    dayOfWeek: number,
-    startTime: string,
-    endTime: string,
-    venue: string,
-    notes: string
-  ) {
+  async function deleteTimetableEntry(entryId: string, semesterId: string) {
     const {
       data: { user },
     } = await supabase.auth.getUser();
 
     if (!user) {
-      setMessage("You are not logged in.");
-      return false;
-    }
-
-    if (endTime <= startTime) {
-      setMessage("End time must be later than start time.");
-      return false;
-    }
-
-    const { error } = await supabase
-      .from("timetable_entries")
-      .update({
-        semester_id: semesterId,
-        course_id: courseId,
-        day_of_week: dayOfWeek,
-        start_time: startTime,
-        end_time: endTime,
-        venue: venue.trim() || null,
-        notes: notes.trim() || null,
-      })
-      .eq("id", entryId)
-      .eq("user_id", user.id);
-
-    if (error) {
-      setMessage(
-        `Failed to update timetable entry: ${error.message}`
-      );
-      return false;
-    }
-
-    await loadTimetable(semesterId);
-    return true;
-  }
-
-  async function deleteTimetableEntry(
-    entryId: string,
-    semesterId: string
-  ) {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      setMessage("You are not logged in.");
+      showMessage("You are not logged in.", "error");
       return false;
     }
 
@@ -625,8 +1546,9 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
       .eq("user_id", user.id);
 
     if (error) {
-      setMessage(
-        `Failed to delete timetable entry: ${error.message}`
+      showMessage(
+        `Failed to delete timetable entry: ${error.message}`,
+        "error"
       );
       return false;
     }
@@ -640,15 +1562,8 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
   // =========================================================
 
   function validateDates() {
-    if (
-      startDate &&
-      endDate &&
-      endDate < startDate
-    ) {
-      setMessage(
-        "End date cannot be before the start date."
-      );
-
+    if (startDate && endDate && endDate < startDate) {
+      showMessage("End date cannot be before the start date.", "error");
       return false;
     }
 
@@ -678,11 +1593,9 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
 
   function handleCancelEdit() {
     setEditing(false);
-
     setName("");
     setStartDate("");
     setEndDate("");
-
     setMessage("");
   }
 
@@ -695,12 +1608,10 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
   ) {
     event.preventDefault();
 
-    if (!semester) return;
+    if (!semester || loading || activatingId !== null) return;
 
     if (!name.trim()) {
-      setMessage(
-        "Semester name cannot be empty."
-      );
+      showMessage("Semester name cannot be empty.", "error");
       return;
     }
 
@@ -711,140 +1622,141 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     setLoading(true);
     setMessage("");
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-    if (!user) {
-      setMessage("You are not logged in.");
-      setLoading(false);
-      return;
-    }
+      if (!user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
 
-    const {
-      data,
-      error,
-    } = await supabase
-      .from("semesters")
-      .update({
-        name: name.trim(),
-        start_date: startDate || null,
-        end_date: endDate || null,
-      })
-      .eq("id", semester.id)
-      .eq("user_id", user.id)
-      .select(
-        "id, name, start_date, end_date, is_active"
-      )
-      .single();
+      const { data, error } = await supabase
+        .from("semesters")
+        .update({
+          name: name.trim(),
+          start_date: startDate || null,
+          end_date: endDate || null,
+        })
+        .eq("id", semester.id)
+        .eq("user_id", user.id)
+        .select("id, name, start_date, end_date, is_active")
+        .single();
 
-    if (error) {
-      setMessage(
-        `Failed to update semester: ${error.message}`
+      if (error) {
+        showMessage(`Failed to update semester: ${error.message}`, "error");
+        return;
+      }
+
+      setSemester(data);
+      setSemesters((current) =>
+        current.map((item) => (item.id === data.id ? data : item))
       );
+
+      setName("");
+      setStartDate("");
+      setEndDate("");
+      setEditing(false);
+
+      showMessage("Semester updated successfully!", "success");
+    } finally {
       setLoading(false);
-      return;
     }
-
-    setSemester(data);
-
-    setSemesters((current) =>
-      current.map((item) =>
-        item.id === data.id ? data : item
-      )
-    );
-
-    setName("");
-    setStartDate("");
-    setEndDate("");
-
-    setEditing(false);
-
-    setMessage(
-      "Semester updated successfully!"
-    );
-
-    setLoading(false);
   }
 
   // =========================================================
   // END ACTIVE SEMESTER
   // =========================================================
 
-  async function handleEndSemester() {
+  function requestEndSemester() {
     if (!semester) return;
+    if (pendingOperation) {
+      showMessage(
+        "Please reconcile or resolve your pending timetable save before ending the active semester.",
+        "error"
+      );
+      return;
+    }
+    setEndDialogOpen(true);
+  }
 
-    const confirmed = window.confirm(
-      `Are you sure you want to end "${semester.name}"?\n\nYour courses and absence records will NOT be deleted. The semester will only become inactive.`
-    );
+  async function confirmEndSemester() {
+    if (loading || activatingId !== null) {
+      return;
+    }
 
-    if (!confirmed) {
+    if (pendingOperation) {
+      setEndDialogOpen(false);
+      showMessage(
+        "Please reconcile or resolve your pending timetable save before ending the active semester.",
+        "error"
+      );
+      return;
+    }
+
+    if (!semester) {
+      setEndDialogOpen(false);
       return;
     }
 
     setLoading(true);
     setMessage("");
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-    if (!user) {
-      setMessage("You are not logged in.");
-      setLoading(false);
-      return;
-    }
+      if (!user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
 
-    const {
-      error,
-    } = await supabase
-      .from("semesters")
-      .update({
+      const { error } = await supabase
+        .from("semesters")
+        .update({
+          is_active: false,
+        })
+        .eq("id", semester.id)
+        .eq("user_id", user.id);
+
+      if (error) {
+        showMessage(`Failed to end semester: ${error.message}`, "error");
+        return;
+      }
+
+      const endedSemester = {
+        ...semester,
         is_active: false,
-      })
-      .eq("id", semester.id)
-      .eq("user_id", user.id);
+      };
 
-    if (error) {
-      setMessage(
-        `Failed to end semester: ${error.message}`
+      setSemester(null);
+      setTimetableEntries([]);
+      setTimetableCourses([]);
+      setActiveCourses([]);
+      setShowTimetableForm(false);
+      setEditingTimetableEntry(null);
+
+      setSemesters((current) =>
+        current.map((item) => (item.id === semester.id ? endedSemester : item))
       );
+
+      setEditing(false);
+      setCreating(false);
+
+      setName("");
+      setStartDate("");
+      setEndDate("");
+
+      showMessage(
+        `${semester.name} has been ended. Your historical data is preserved.`,
+        "success"
+      );
+    } finally {
       setLoading(false);
-      return;
+      setEndDialogOpen(false);
     }
-
-    const endedSemester = {
-      ...semester,
-      is_active: false,
-    };
-
-    setSemester(null);
-    setTimetableEntries([]);
-    setTimetableCourses([]);
-    setActiveCourses([]);
-    setShowTimetableForm(false);
-    setEditingTimetableEntry(null);
-
-    setSemesters((current) =>
-      current.map((item) =>
-        item.id === semester.id
-          ? endedSemester
-          : item
-      )
-    );
-
-    setEditing(false);
-    setCreating(false);
-
-    setName("");
-    setStartDate("");
-    setEndDate("");
-
-    setMessage(
-      `${semester.name} has been ended. Your historical data is preserved.`
-    );
-
-    setLoading(false);
   }
 
   // =========================================================
@@ -868,11 +1780,9 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
 
   function handleCancelCreating() {
     setCreating(false);
-
     setName("");
     setStartDate("");
     setEndDate("");
-
     setMessage("");
   }
 
@@ -885,10 +1795,12 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
   ) {
     event.preventDefault();
 
+    if (loading || activatingId !== null) {
+      return;
+    }
+
     if (!name.trim()) {
-      setMessage(
-        "Semester name cannot be empty."
-      );
+      showMessage("Semester name cannot be empty.", "error");
       return;
     }
 
@@ -899,109 +1811,87 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     setLoading(true);
     setMessage("");
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-    if (!user) {
-      setMessage("You are not logged in.");
-      setLoading(false);
-      return;
-    }
+      if (!user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
 
-    // Safety check: do not create another
-    // active semester.
-    const {
-      data: activeSemester,
-      error: activeError,
-    } = await supabase
-      .from("semesters")
-      .select("id")
-      .eq("user_id", user.id)
-      .eq("is_active", true)
-      .maybeSingle();
+      // Safety check: do not create another active semester.
+      const { data: activeSemester, error: activeError } = await supabase
+        .from("semesters")
+        .select("id")
+        .eq("user_id", user.id)
+        .eq("is_active", true)
+        .maybeSingle();
 
-    if (activeError) {
-      setMessage(
-        `Unable to check active semester: ${activeError.message}`
-      );
-      setLoading(false);
-      return;
-    }
+      if (activeError) {
+        showMessage(
+          `Unable to check active semester: ${activeError.message}`,
+          "error"
+        );
+        return;
+      }
 
-    if (activeSemester) {
-      setMessage(
-        "You already have an active semester. End it before creating a new one."
-      );
+      if (activeSemester) {
+        showMessage(
+          "You already have an active semester. End it before creating a new one.",
+          "error"
+        );
+        await loadSemesters();
+        setCreating(false);
+        return;
+      }
 
-      setLoading(false);
+      const { data, error } = await supabase
+        .from("semesters")
+        .insert({
+          user_id: user.id,
+          name: name.trim(),
+          start_date: startDate || null,
+          end_date: endDate || null,
+          is_active: true,
+        })
+        .select("id, name, start_date, end_date, is_active")
+        .single();
 
-      await loadSemesters();
+      if (error) {
+        showMessage(`Failed to create semester: ${error.message}`, "error");
+        return;
+      }
+
+      setSemester(data);
+      setTimetableEntries([]);
+      setTimetableCourses([]);
+      setActiveCourses([]);
+      setShowTimetableForm(false);
+      setEditingTimetableEntry(null);
+
+      setSemesters((current) => [data, ...current]);
+
+      setName("");
+      setStartDate("");
+      setEndDate("");
 
       setCreating(false);
+      setEditing(false);
+      setViewing(false);
 
-      return;
-    }
-
-    const {
-      data,
-      error,
-    } = await supabase
-      .from("semesters")
-      .insert({
-        user_id: user.id,
-        name: name.trim(),
-        start_date: startDate || null,
-        end_date: endDate || null,
-        is_active: true,
-      })
-      .select(
-        "id, name, start_date, end_date, is_active"
-      )
-      .single();
-
-    if (error) {
-      setMessage(
-        `Failed to create semester: ${error.message}`
-      );
+      showMessage("New semester created successfully!", "success");
+    } finally {
       setLoading(false);
-      return;
     }
-
-    setSemester(data);
-    setTimetableEntries([]);
-    setTimetableCourses([]);
-    setActiveCourses([]);
-    setShowTimetableForm(false);
-    setEditingTimetableEntry(null);
-
-    setSemesters((current) => [
-      data,
-      ...current,
-    ]);
-
-    setName("");
-    setStartDate("");
-    setEndDate("");
-
-    setCreating(false);
-    setEditing(false);
-    setViewing(false);
-
-    setMessage(
-      "New semester created successfully!"
-    );
-
-    setLoading(false);
   }
 
   // =========================================================
   // VIEW OLD SEMESTER
   // =========================================================
 
-  async function handleViewSemester(
-    semesterToView: Semester
-  ) {
+  async function handleViewSemester(semesterToView: Semester) {
     setLoading(true);
     setMessage("");
 
@@ -1009,73 +1899,59 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     setSelectedCourses([]);
     setSelectedAbsences([]);
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      setMessage("You are not logged in.");
-      setLoading(false);
-      return;
-    }
-
-    // Load courses belonging to this semester.
-    const {
-      data: courseData,
-      error: courseError,
-    } = await supabase
-      .from("courses")
-      .select(
-        "id, name, code, instructor, max_absences"
-      )
-      .eq("user_id", user.id)
-      .eq(
-        "semester_id",
-        semesterToView.id
-      )
-      .order("name");
-
-    if (courseError) {
-      setMessage(courseError.message);
-      setLoading(false);
-      return;
-    }
-
-    const courses = courseData ?? [];
-
-    setSelectedCourses(courses);
-
-    // Load absences for courses in this semester.
-    if (courses.length > 0) {
-      const courseIds = courses.map(
-        (course) => course.id
-      );
-
+    try {
       const {
-        data: absenceData,
-        error: absenceError,
-      } = await supabase
-        .from("absences")
-        .select("id, course_id")
-        .eq("user_id", user.id)
-        .in("course_id", courseIds);
+        data: { user },
+      } = await supabase.auth.getUser();
 
-      if (absenceError) {
-        setMessage(absenceError.message);
-        setLoading(false);
+      if (!user) {
+        setSelectedSemester(null);
+        showMessage("You are not logged in.", "error");
         return;
       }
 
-      setSelectedAbsences(
-        absenceData ?? []
-      );
+      // Load courses belonging to this semester.
+      const { data: courseData, error: courseError } = await supabase
+        .from("courses")
+        .select("id, name, code, instructor, max_absences")
+        .eq("user_id", user.id)
+        .eq("semester_id", semesterToView.id)
+        .order("name");
+
+      if (courseError) {
+        setSelectedSemester(null);
+        showMessage(courseError.message, "error");
+        return;
+      }
+
+      const courses = courseData ?? [];
+      setSelectedCourses(courses);
+
+      // Load absences for courses in this semester.
+      if (courses.length > 0) {
+        const courseIds = courses.map((course) => course.id);
+
+        const { data: absenceData, error: absenceError } = await supabase
+          .from("absences")
+          .select("id, course_id")
+          .eq("user_id", user.id)
+          .in("course_id", courseIds);
+
+        if (absenceError) {
+          setSelectedSemester(null);
+          showMessage(absenceError.message, "error");
+          return;
+        }
+
+        setSelectedAbsences(absenceData ?? []);
+      }
+
+      setViewing(true);
+      setEditing(false);
+      setCreating(false);
+    } finally {
+      setLoading(false);
     }
-
-    setViewing(true);
-    setEditing(false);
-    setCreating(false);
-
-    setLoading(false);
   }
 
   // =========================================================
@@ -1094,163 +1970,151 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
   // ACTIVATE OLD SEMESTER
   // =========================================================
 
-  async function handleActivateSemester(
-    semesterToActivate: Semester
-  ) {
-    if (semesterToActivate.is_active) {
+  function requestActivateSemester(target: Semester) {
+    if (target.is_active) {
       return;
     }
 
-    const currentActive =
-      semesters.find(
-        (item) => item.is_active
+    if (pendingOperation) {
+      showMessage(
+        "Please reconcile or resolve your pending timetable save before switching semesters.",
+        "error"
       );
-
-    let confirmedMessage =
-      `Activate "${semesterToActivate.name}"?`;
-
-    if (currentActive) {
-      confirmedMessage =
-        `"${currentActive.name}" is currently active.\n\nActivating "${semesterToActivate.name}" will make "${currentActive.name}" inactive.\n\nYour courses and absences will be preserved.\n\nContinue?`;
-    }
-
-    const confirmed = window.confirm(
-      confirmedMessage
-    );
-
-    if (!confirmed) {
       return;
     }
 
-    setActivatingId(
-      semesterToActivate.id
-    );
+    setSemesterToActivate(target);
+  }
+
+  async function confirmActivateSemester() {
+    if (activatingId !== null || loading) {
+      return;
+    }
+
+    if (pendingOperation) {
+      setSemesterToActivate(null);
+      showMessage(
+        "Please reconcile or resolve your pending timetable save before switching semesters.",
+        "error"
+      );
+      return;
+    }
+
+    if (!semesterToActivate || semesterToActivate.is_active) {
+      setSemesterToActivate(null);
+      return;
+    }
+
+    const target = semesterToActivate;
+    setActivatingId(target.id);
     setMessage("");
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-    if (!user) {
-      setMessage("You are not logged in.");
-      setActivatingId(null);
-      return;
-    }
+      if (!user) {
+        showMessage("You are not logged in.", "error");
+        return;
+      }
 
-    /*
-     * Step 1:
-     * Deactivate the currently active semester.
-     */
-    const {
-      error: deactivateError,
-    } = await supabase
-      .from("semesters")
-      .update({
-        is_active: false,
-      })
-      .eq("user_id", user.id)
-      .eq("is_active", true);
-
-    if (deactivateError) {
-      setMessage(
-        `Failed to switch semester: ${deactivateError.message}`
-      );
-
-      setActivatingId(null);
-      return;
-    }
-
-    /*
-     * Step 2:
-     * Activate the selected semester.
-     */
-    const {
-      data: activatedSemester,
-      error: activateError,
-    } = await supabase
-      .from("semesters")
-      .update({
-        is_active: true,
-      })
-      .eq(
-        "id",
-        semesterToActivate.id
-      )
-      .eq("user_id", user.id)
-      .select(
-        "id, name, start_date, end_date, is_active"
-      )
-      .single();
-
-    if (activateError) {
-      setMessage(
-        `The old semester was deactivated, but the selected semester could not be activated: ${activateError.message}`
-      );
-
-      setActivatingId(null);
-
-      await loadSemesters();
-
-      return;
-    }
-
-    /*
-     * Update local state.
-     */
-    setSemesters((current) =>
-      current.map((item) => {
-        if (
-          item.id ===
-          activatedSemester.id
-        ) {
-          return activatedSemester;
-        }
-
-        return {
-          ...item,
+      /*
+       * Step 1:
+       * Deactivate the currently active semester.
+       */
+      const { error: deactivateError } = await supabase
+        .from("semesters")
+        .update({
           is_active: false,
-        };
-      })
-    );
+        })
+        .eq("user_id", user.id)
+        .eq("is_active", true);
 
-    setSemester(activatedSemester);
-    setShowTimetableForm(false);
-    setEditingTimetableEntry(null);
-    setTimetableEntries([]);
-    setTimetableCourses([]);
-    setActiveCourses([]);
+      if (deactivateError) {
+        showMessage(
+          `Failed to switch semester: ${deactivateError.message}`,
+          "error"
+        );
+        return;
+      }
 
-    setViewing(false);
-    setSelectedSemester(null);
-    setSelectedCourses([]);
-    setSelectedAbsences([]);
+      /*
+       * Step 2:
+       * Activate the selected semester.
+       */
+      const { data: activatedSemester, error: activateError } = await supabase
+        .from("semesters")
+        .update({
+          is_active: true,
+        })
+        .eq("id", target.id)
+        .eq("user_id", user.id)
+        .select("id, name, start_date, end_date, is_active")
+        .single();
 
-    await loadTimetable(activatedSemester.id);
-    const coursesLoaded = await loadActiveCourses(
-      activatedSemester.id,
-      user.id
-    );
+      if (activateError) {
+        showMessage(
+          `The old semester was deactivated, but the selected semester could not be activated: ${activateError.message}`,
+          "error"
+        );
+        await loadSemesters(true);
+        return;
+      }
 
-    if (coursesLoaded) {
-      setMessage(
-        `${activatedSemester.name} is now the active semester.`
+      /*
+       * Update local state.
+       */
+      setSemesters((current) =>
+        current.map((item) => {
+          if (item.id === activatedSemester.id) {
+            return activatedSemester;
+          }
+
+          return {
+            ...item,
+            is_active: false,
+          };
+        })
       );
-    }
 
-    setActivatingId(null);
+      setSemester(activatedSemester);
+      setShowTimetableForm(false);
+      setEditingTimetableEntry(null);
+      setTimetableEntries([]);
+      setTimetableCourses([]);
+      setActiveCourses([]);
+
+      setViewing(false);
+      setSelectedSemester(null);
+      setSelectedCourses([]);
+      setSelectedAbsences([]);
+
+      await loadTimetable(activatedSemester.id);
+      const coursesLoaded = await loadActiveCourses(
+        activatedSemester.id,
+        user.id
+      );
+
+      if (coursesLoaded) {
+        showMessage(
+          `${activatedSemester.name} is now the active semester.`,
+          "success"
+        );
+      }
+    } finally {
+      setActivatingId(null);
+      setSemesterToActivate(null);
+    }
   }
 
   // =========================================================
   // GET ABSENCE COUNT FOR COURSE
   // =========================================================
 
-  function getCourseAbsenceCount(
-    courseId: string
-  ) {
-    return selectedAbsences.filter(
-      (absence) =>
-        absence.course_id === courseId
-    ).length;
+  function getCourseAbsenceCount(courseId: string) {
+    return selectedAbsences.filter((absence) => absence.course_id === courseId)
+      .length;
   }
 
   // =========================================================
@@ -1263,8 +2127,7 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
 
   function getSelectedTotalAllowedAbsences() {
     return selectedCourses.reduce(
-      (total, course) =>
-        total + course.max_absences,
+      (total, course) => total + course.max_absences,
       0
     );
   }
@@ -1277,140 +2140,122 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     const isEditing = editing;
 
     return (
-      <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900 dark:shadow-none">
+      <Card padding="lg" className="mx-auto max-w-xl">
+        <CardHeader className="mb-6">
+          <div>
+            <CardTitle>
+              {isEditing ? "Edit Semester" : "Create Semester"}
+            </CardTitle>
 
-        <div className="mb-6">
-          <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-            {isEditing
-              ? "Edit Semester"
-              : "Create Semester"}
-          </h2>
+            <p className="mt-1 text-sm text-muted">
+              {isEditing
+                ? "Update your current semester details."
+                : "Create a new active semester."}
+            </p>
+          </div>
 
-          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-            {isEditing
-              ? "Update your current semester details."
-              : "Create a new active semester."}
-          </p>
-        </div>
+          <StatusBadge
+            variant={isEditing ? "ongoing" : "active"}
+            label={isEditing ? "Editing" : "New active semester"}
+            size="sm"
+          />
+        </CardHeader>
 
         <form
-          onSubmit={
-            isEditing
-              ? handleUpdateSemester
-              : handleCreateSemester
-          }
-          className="space-y-5"
+          onSubmit={isEditing ? handleUpdateSemester : handleCreateSemester}
+          className="space-y-4"
         >
-
-          {/* NAME */}
-
           <div>
             <label
               htmlFor="name"
-              className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
+              className="mb-1.5 block text-sm font-medium text-foreground"
             >
-              Semester Name
+              Semester name
             </label>
 
             <input
               id="name"
               type="text"
               value={name}
-              onChange={(event) =>
-                setName(event.target.value)
-              }
+              onChange={(event) => setName(event.target.value)}
               required
               placeholder="e.g. Semester 5"
-              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none placeholder:text-slate-400 focus:border-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-slate-400"
+              className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted transition focus:border-accent"
             />
           </div>
 
-          {/* START DATE */}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="startDate"
+                className="mb-1.5 block text-sm font-medium text-foreground"
+              >
+                Start date
+              </label>
 
-          <div>
-            <label
-              htmlFor="startDate"
-              className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
-            >
-              Start Date
-            </label>
+              <input
+                id="startDate"
+                type="date"
+                value={startDate}
+                onChange={(event) => setStartDate(event.target.value)}
+                className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground transition focus:border-accent"
+              />
+            </div>
 
-            <input
-              id="startDate"
-              type="date"
-              value={startDate}
-              onChange={(event) =>
-                setStartDate(
-                  event.target.value
-                )
-              }
-              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-slate-400"
-            />
+            <div>
+              <label
+                htmlFor="endDate"
+                className="mb-1.5 block text-sm font-medium text-foreground"
+              >
+                End date
+              </label>
+
+              <input
+                id="endDate"
+                type="date"
+                value={endDate}
+                onChange={(event) => setEndDate(event.target.value)}
+                className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 py-2.5 text-sm text-foreground transition focus:border-accent"
+              />
+            </div>
           </div>
 
-          {/* END DATE */}
-
-          <div>
-            <label
-              htmlFor="endDate"
-              className="mb-2 block text-sm font-medium text-slate-700 dark:text-slate-300"
-            >
-              End Date
-            </label>
-
-            <input
-              id="endDate"
-              type="date"
-              value={endDate}
-              onChange={(event) =>
-                setEndDate(
-                  event.target.value
-                )
-              }
-              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-slate-400"
-            />
-          </div>
-
-          {/* BUTTONS */}
-
-          <div className="flex flex-col gap-3 sm:flex-row">
-
+          <div className="flex flex-col gap-2.5 pt-2 sm:flex-row">
             <button
               type="submit"
               disabled={loading}
-              className="flex-1 rounded-xl bg-slate-900 px-4 py-3 font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+              className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl bg-brand px-4 py-2.5 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {loading
                 ? isEditing
                   ? "Saving..."
                   : "Creating..."
                 : isEditing
-                ? "Save Changes"
-                : "Create Semester"}
+                  ? "Save changes"
+                  : "Create semester"}
             </button>
 
             <button
               type="button"
-              onClick={
-                isEditing
-                  ? handleCancelEdit
-                  : handleCancelCreating
-              }
+              onClick={isEditing ? handleCancelEdit : handleCancelCreating}
               disabled={loading}
-              className="flex-1 rounded-xl border border-slate-300 px-4 py-3 font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2.5 text-sm font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
             >
               Cancel
             </button>
-
           </div>
         </form>
 
         {message && (
-          <p className="mt-5 whitespace-pre-line rounded-xl bg-slate-100 p-4 text-sm text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+          <AlertBanner
+            variant={messageVariant}
+            className="mt-5"
+            onDismiss={() => setMessage("")}
+          >
             {message}
-          </p>
+          </AlertBanner>
         )}
-      </div>
+      </Card>
     );
   }
 
@@ -1435,12 +2280,13 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
     const pageHeight = pdf.internal.pageSize.getHeight();
 
     const marginX = 12;
-    const headerTop = 12;
-    const gridTop = 45;
-    const headerHeight = 10;
-    const footerY = pageHeight - 8;
-    const gridBottom = footerY - 8;
-    const bodyTop = gridTop + headerHeight;
+    const headerTop = 10;
+    const gridTop = 34;
+    const dayHeaderHeight = 9;
+    const footerY = pageHeight - 7;
+    const gridBottom = footerY - 6;
+    const bodyTop = gridTop + dayHeaderHeight;
+    const availableBodyHeight = gridBottom - bodyTop;
 
     const days = [
       { value: 1, label: "Monday" },
@@ -1451,41 +2297,25 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
       { value: 6, label: "Saturday" },
     ];
 
-    const timeColumnWidth = 25;
-    const dayColumnWidth =
-      (pageWidth - marginX * 2 - timeColumnWidth) /
-      days.length;
+    const timeColumnWidth = 23;
+    const contentWidth = pageWidth - marginX * 2;
+    const gridBodyWidth = contentWidth - timeColumnWidth;
 
     const allEntries = [...timetableEntries].sort(
       (a, b) =>
-        timeToMinutes(a.start_time) -
-        timeToMinutes(b.start_time)
+        timeToMinutes(a.start_time) - timeToMinutes(b.start_time) ||
+        timeToMinutes(a.end_time) - timeToMinutes(b.end_time)
     );
 
-    /*
-     * Keep the PDF timetable consistent with the application's
-     * weekly timetable: 8:00 AM to 6:00 PM.
-     *
-     * If a user has a class outside that range, extend the range
-     * by whole hours rather than clipping the class.
-     *
-     * The grid itself uses ONE-HOUR rows only. Classes can still
-     * start/end at exact times such as 10:30 AM or 3:15 PM; their
-     * blocks are positioned proportionally inside the hourly grid.
-     */
     const DEFAULT_START_MINUTES = 8 * 60;
     const DEFAULT_END_MINUTES = 18 * 60;
 
     const earliestEntry = Math.min(
-      ...allEntries.map((entry) =>
-        timeToMinutes(entry.start_time)
-      )
+      ...allEntries.map((entry) => timeToMinutes(entry.start_time))
     );
 
     const latestEntry = Math.max(
-      ...allEntries.map((entry) =>
-        timeToMinutes(entry.end_time)
-      )
+      ...allEntries.map((entry) => timeToMinutes(entry.end_time))
     );
 
     const minMinutes = Math.min(
@@ -1498,271 +2328,165 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
       Math.ceil(latestEntry / 60) * 60
     );
 
-    const totalMinutes = maxMinutes - minMinutes;
-    const bodyHeight = gridBottom - bodyTop;
+    const totalHours = Math.max(1, (maxMinutes - minMinutes) / 60);
+    const MIN_HOUR_HEIGHT = 12.5;
+    const maxHoursPerPage = Math.max(
+      6,
+      Math.floor(availableBodyHeight / MIN_HOUR_HEIGHT)
+    );
 
-    const timeToY = (minutes: number) =>
-      bodyTop +
-      ((minutes - minMinutes) / totalMinutes) *
-        bodyHeight;
-
-    const courseColors = [
-      [239, 246, 255],
-      [240, 253, 244],
-      [255, 247, 237],
-      [250, 245, 255],
-      [236, 254, 255],
-      [255, 241, 242],
-    ];
-
-    const courseColorMap = new Map<
-      string,
-      [number, number, number]
-    >();
-
-    let colorIndex = 0;
-
-    for (const course of timetableCourses) {
-      courseColorMap.set(
-        course.id,
-        courseColors[
-          colorIndex % courseColors.length
-        ] as [number, number, number]
-      );
-      colorIndex += 1;
+    const pageSlices: { startMinutes: number; endMinutes: number }[] = [];
+    if (totalHours <= maxHoursPerPage) {
+      pageSlices.push({ startMinutes: minMinutes, endMinutes: maxMinutes });
+    } else {
+      for (
+        let cursor = minMinutes;
+        cursor < maxMinutes;
+        cursor += maxHoursPerPage * 60
+      ) {
+        pageSlices.push({
+          startMinutes: cursor,
+          endMinutes: Math.min(cursor + maxHoursPerPage * 60, maxMinutes),
+        });
+      }
     }
 
-    const academicYear = getAcademicYear(semester);
+    type PdfPalette = {
+      fill: [number, number, number];
+      accent: [number, number, number];
+      title: [number, number, number];
+    };
 
-    const generatedDate = new Intl.DateTimeFormat(
-      undefined,
+    const coursePalettes: PdfPalette[] = [
       {
-        day: "numeric",
-        month: "short",
-        year: "numeric",
-      }
-    ).format(new Date());
+        fill: [239, 246, 255],
+        accent: [59, 130, 246],
+        title: [30, 58, 138],
+      },
+      {
+        fill: [236, 253, 245],
+        accent: [16, 185, 129],
+        title: [6, 95, 70],
+      },
+      {
+        fill: [255, 251, 235],
+        accent: [217, 119, 6],
+        title: [146, 64, 14],
+      },
+      {
+        fill: [245, 243, 255],
+        accent: [124, 58, 237],
+        title: [91, 33, 182],
+      },
+      {
+        fill: [236, 254, 255],
+        accent: [8, 145, 178],
+        title: [21, 94, 117],
+      },
+      {
+        fill: [255, 241, 242],
+        accent: [225, 29, 72],
+        title: [159, 18, 57],
+      },
+    ];
 
-    // =========================================================
-    // PDF HEADER
-    // =========================================================
-
-    pdf.setTextColor(15, 23, 42);
-    pdf.setFont("helvetica", "bold");
-    pdf.setFontSize(18);
-
-    pdf.text(
-      "CURRENT SEMESTER TIMETABLE",
-      marginX,
-      headerTop + 4
-    );
-
-    pdf.setFont("helvetica", "normal");
-    pdf.setFontSize(10);
-    pdf.setTextColor(71, 85, 105);
-
-    const semesterMeta = academicYear
-      ? `${semester.name} · Academic Year ${academicYear}`
-      : semester.name;
-
-    pdf.text(
-      semesterMeta,
-      marginX,
-      headerTop + 11
-    );
-
-    pdf.text(
-      `Generated on ${generatedDate}`,
-      pageWidth - marginX,
-      headerTop + 11,
-      { align: "right" }
-    );
-
-    // =========================================================
-    // TABLE HEADER
-    // =========================================================
-
-    pdf.setFillColor(15, 23, 42);
-
-    pdf.rect(
-      marginX,
-      gridTop,
-      timeColumnWidth,
-      headerHeight,
-      "F"
-    );
-
-    pdf.setFont("helvetica", "bold");
-    pdf.setFontSize(8);
-    pdf.setTextColor(255, 255, 255);
-
-    pdf.text(
-      "TIME",
-      marginX + timeColumnWidth / 2,
-      gridTop + 6.5,
-      { align: "center" }
-    );
-
-    days.forEach((day, index) => {
-      const x =
-        marginX +
-        timeColumnWidth +
-        index * dayColumnWidth;
-
-      pdf.setFillColor(15, 23, 42);
-
-      pdf.rect(
-        x,
-        gridTop,
-        dayColumnWidth,
-        headerHeight,
-        "F"
-      );
-
-      pdf.setTextColor(255, 255, 255);
-      pdf.setFont("helvetica", "bold");
-      pdf.setFontSize(8);
-
-      pdf.text(
-        day.label.toUpperCase(),
-        x + dayColumnWidth / 2,
-        gridTop + 6.5,
-        { align: "center" }
+    const coursePaletteMap = new Map<string, PdfPalette>();
+    timetableCourses.forEach((course, index) => {
+      coursePaletteMap.set(
+        course.id,
+        coursePalettes[index % coursePalettes.length]
       );
     });
 
-    // =========================================================
-    // HOURLY GRID
-    // =========================================================
-
-    /*
-     * Only full-hour rows are drawn and labelled.
-     * There are intentionally NO 30-minute grid rows.
-     */
-    for (
-      let minutes = minMinutes;
-      minutes <= maxMinutes;
-      minutes += 60
-    ) {
-      const y = timeToY(minutes);
-
-      pdf.setDrawColor(203, 213, 225);
-      pdf.setLineWidth(
-        minutes === minMinutes ||
-          minutes === maxMinutes
-          ? 0.35
-          : 0.2
-      );
-
-      pdf.line(
-        marginX,
-        y,
-        pageWidth - marginX,
-        y
-      );
-
-      if (minutes < maxMinutes) {
-        pdf.setTextColor(71, 85, 105);
-        pdf.setFont("helvetica", "normal");
-        pdf.setFontSize(7);
-
-        pdf.text(
-          formatPdfTime(
-            `${String(
-              Math.floor(minutes / 60)
-            ).padStart(2, "0")}:00`
-          ),
-          marginX + timeColumnWidth / 2,
-          y + 3.2,
-          { align: "center" }
-        );
+    const formatSemesterDate = (value: string | null) => {
+      if (!value) {
+        return "";
       }
-    }
 
-    // =========================================================
-    // VERTICAL GRID LINES
-    // =========================================================
+      const parsed = new Date(`${value}T00:00:00`);
+      if (Number.isNaN(parsed.getTime())) {
+        return value;
+      }
 
-    for (let index = 0; index <= days.length; index += 1) {
-      const x =
-        marginX +
-        timeColumnWidth +
-        index * dayColumnWidth;
+      return new Intl.DateTimeFormat(undefined, {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      }).format(parsed);
+    };
 
-      pdf.setDrawColor(203, 213, 225);
-      pdf.setLineWidth(0.2);
+    const fitText = (value: string, maxWidth: number) => {
+      const normalized = value.trim();
+      if (!normalized || maxWidth <= 2) {
+        return "";
+      }
 
-      pdf.line(
-        x,
-        bodyTop,
-        x,
-        gridBottom
-      );
-    }
+      if (pdf.getTextWidth(normalized) <= maxWidth) {
+        return normalized;
+      }
 
-    pdf.setDrawColor(100, 116, 139);
-    pdf.setLineWidth(0.35);
+      const ellipsis = "...";
+      if (pdf.getTextWidth(ellipsis) > maxWidth) {
+        return "";
+      }
 
-    pdf.line(
-      marginX,
-      bodyTop,
-      marginX,
-      gridBottom
-    );
+      let low = 0;
+      let high = normalized.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        const candidate = `${normalized.slice(0, mid).trimEnd()}${ellipsis}`;
+        if (pdf.getTextWidth(candidate) <= maxWidth) {
+          low = mid;
+        } else {
+          high = mid - 1;
+        }
+      }
 
-    // =========================================================
-    // COURSE BLOCKS
-    // =========================================================
+      return low > 0
+        ? `${normalized.slice(0, low).trimEnd()}${ellipsis}`
+        : ellipsis;
+    };
 
-    /*
-     * The application allows overlapping classes on the same day.
-     * Examples:
-     *   - two classes at the same time
-     *   - a long class containing a shorter class
-     *   - two classes that partially overlap
-     *
-     * Build horizontal lanes for each day so overlapping entries
-     * are displayed side-by-side instead of one being hidden by
-     * another. Entries that do not overlap can reuse a lane.
-     */
+    const academicYear = getAcademicYear(semester);
+    const startLabel = formatSemesterDate(semester.start_date);
+    const endLabel = formatSemesterDate(semester.end_date);
+    const dateRange =
+      startLabel && endLabel
+        ? `${startLabel} – ${endLabel}`
+        : startLabel || endLabel || "";
+
+    const generatedDate = new Intl.DateTimeFormat(undefined, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    }).format(new Date());
+
+    // Compute per-day horizontal overlap lanes once across all classes
     const entriesByDay = new Map<number, TimetableEntry[]>();
-
     for (const entry of allEntries) {
       const current = entriesByDay.get(entry.day_of_week) ?? [];
       current.push(entry);
       entriesByDay.set(entry.day_of_week, current);
     }
 
-    const laneInfo = new Map<
-      string,
-      { lane: number; laneCount: number }
-    >();
+    const laneInfo = new Map<string, { lane: number; laneCount: number }>();
+    const dayMaxLanes = new Map<number, number>();
 
     for (const day of days) {
-      const dayEntries = (
-        entriesByDay.get(day.value) ?? []
-      ).sort(
+      const dayEntries = (entriesByDay.get(day.value) ?? []).sort(
         (a, b) =>
-          timeToMinutes(a.start_time) -
-            timeToMinutes(b.start_time) ||
-          timeToMinutes(a.end_time) -
-            timeToMinutes(b.end_time)
+          timeToMinutes(a.start_time) - timeToMinutes(b.start_time) ||
+          timeToMinutes(a.end_time) - timeToMinutes(b.end_time)
       );
 
       const laneEndTimes: number[] = [];
-      const assignments: {
-        entry: TimetableEntry;
-        lane: number;
-      }[] = [];
+      const assignments: { entry: TimetableEntry; lane: number }[] = [];
 
       for (const entry of dayEntries) {
         const start = timeToMinutes(entry.start_time);
         const end = timeToMinutes(entry.end_time);
 
-        let lane = laneEndTimes.findIndex(
-          (laneEnd) => laneEnd <= start
-        );
-
+        let lane = laneEndTimes.findIndex((laneEnd) => laneEnd <= start);
         if (lane === -1) {
           lane = laneEndTimes.length;
           laneEndTimes.push(end);
@@ -1773,660 +2497,1126 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
         assignments.push({ entry, lane });
       }
 
-      /*
-       * For each entry, determine the number of lanes active at
-       * any point during that entry. This makes the width exact
-       * for the local overlap group instead of shrinking every
-       * class on a busy day unnecessarily.
-       */
+      let maxDayLaneCount = 1;
+
       for (const assignment of assignments) {
-        const entryStart = timeToMinutes(
-          assignment.entry.start_time
-        );
-        const entryEnd = timeToMinutes(
-          assignment.entry.end_time
-        );
+        const entryStart = timeToMinutes(assignment.entry.start_time);
+        const entryEnd = timeToMinutes(assignment.entry.end_time);
 
-        const overlapping = assignments.filter(
-          (other) => {
-            const otherStart = timeToMinutes(
-              other.entry.start_time
-            );
-            const otherEnd = timeToMinutes(
-              other.entry.end_time
-            );
-
-            return (
-              otherStart < entryEnd &&
-              otherEnd > entryStart
-            );
-          }
-        );
+        const overlapping = assignments.filter((other) => {
+          const otherStart = timeToMinutes(other.entry.start_time);
+          const otherEnd = timeToMinutes(other.entry.end_time);
+          return otherStart < entryEnd && otherEnd > entryStart;
+        });
 
         const laneCount = Math.max(
           1,
-          ...overlapping.map(
-            (item) => item.lane + 1
-          )
+          ...overlapping.map((item) => item.lane + 1)
         );
+        maxDayLaneCount = Math.max(maxDayLaneCount, laneCount);
 
         laneInfo.set(assignment.entry.id, {
           lane: assignment.lane,
           laneCount,
         });
       }
+
+      dayMaxLanes.set(day.value, maxDayLaneCount);
     }
 
-    for (const entry of allEntries) {
-      const dayIndex = days.findIndex(
-        (day) => day.value === entry.day_of_week
-      );
+    // Allocate wider columns proportionally to days with overlapping classes
+    const dayWeights = days.map((day) => {
+      const maxLanes = dayMaxLanes.get(day.value) ?? 1;
+      return 1 + (maxLanes - 1) * 0.75;
+    });
+    const totalDayWeight = dayWeights.reduce((sum, w) => sum + w, 0);
+    const dayColumnWidths = dayWeights.map(
+      (weight) => (gridBodyWidth * weight) / totalDayWeight
+    );
+    const dayColumnStarts: number[] = [];
+    let runningX = marginX + timeColumnWidth;
+    for (const colWidth of dayColumnWidths) {
+      dayColumnStarts.push(runningX);
+      runningX += colWidth;
+    }
 
-      if (dayIndex < 0) {
-        continue;
-      }
+    const pdfConflicts = findExistingTimetableConflicts(
+      allEntries,
+      timetableCourses
+    );
+    const hasOverlappingClasses = Array.from(dayMaxLanes.values()).some(
+      (count) => count > 1
+    );
+    const refHeaderHeight = 8.5;
+    const refRowHeight = 8.2;
+    const rowsPerRefPage = Math.max(
+      1,
+      Math.floor((gridBottom - (gridTop + refHeaderHeight)) / refRowHeight)
+    );
+    const sortedRefEntries = hasOverlappingClasses
+      ? [...allEntries].sort(
+          (a, b) =>
+            a.day_of_week - b.day_of_week ||
+            timeToMinutes(a.start_time) - timeToMinutes(b.start_time)
+        )
+      : [];
+    const refPageCount = hasOverlappingClasses
+      ? Math.max(1, Math.ceil(sortedRefEntries.length / rowsPerRefPage))
+      : 0;
+    const totalPages = pageSlices.length + refPageCount;
+    const scheduledCourseCount = new Set(
+      allEntries.map((entry) => entry.course_id)
+    ).size;
 
-      const course = timetableCourses.find(
-        (item) => item.id === entry.course_id
-      );
+    const drawPdfHeader = (subRightText: string) => {
+      pdf.setFillColor(37, 99, 235);
+      pdf.roundedRect(marginX, headerTop - 1, 2.2, 5.2, 0.8, 0.8, "F");
 
-      if (!course) {
-        continue;
-      }
-
-      const startMinutes = timeToMinutes(
-        entry.start_time
-      );
-      const endMinutes = timeToMinutes(
-        entry.end_time
-      );
-
-      if (endMinutes <= startMinutes) {
-        continue;
-      }
-
-      const overlap = laneInfo.get(entry.id) ?? {
-        lane: 0,
-        laneCount: 1,
-      };
-
-      const laneGap = 1.2;
-      const dayX =
-        marginX +
-        timeColumnWidth +
-        dayIndex * dayColumnWidth;
-      const usableWidth =
-        dayColumnWidth - laneGap * (overlap.laneCount + 1);
-      const laneWidth =
-        usableWidth / overlap.laneCount;
-
-      const x =
-        dayX +
-        laneGap +
-        overlap.lane * (laneWidth + laneGap);
-
-      const y = timeToY(startMinutes) + 1.2;
-      const height = Math.max(
-        timeToY(endMinutes) -
-          timeToY(startMinutes) -
-          2.4,
-        8
-      );
-      const width = laneWidth;
-
-      const color =
-        courseColorMap.get(entry.course_id) ??
-        ([241, 245, 249] as [
-          number,
-          number,
-          number
-        ]);
-
-      pdf.setFillColor(
-        color[0],
-        color[1],
-        color[2]
-      );
-      pdf.setDrawColor(148, 163, 184);
-      pdf.setLineWidth(0.25);
-
-      pdf.roundedRect(
-        x,
-        y,
-        width,
-        height,
-        1.5,
-        1.5,
-        "FD"
-      );
-
-      const textX = x + 1.8;
-      const rightX = x + width - 1.8;
-
-      /*
-       * PDF timetable cards intentionally show only the three most
-       * useful schedule fields requested for the exported document:
-       *
-       *   1. Course code
-       *   2. Venue / classroom
-       *   3. Time
-       *
-       * Course name, instructor, and notes remain available in the
-       * application timetable but are intentionally omitted here.
-       */
-      pdf.setTextColor(15, 23, 42);
       pdf.setFont("helvetica", "bold");
-      pdf.setFontSize(overlap.laneCount > 1 ? 6.8 : 7.4);
-      pdf.text(course.code, textX, y + 4.2);
-
-      const timeLabel = `${formatPdfTime(
-        entry.start_time
-      )} – ${formatPdfTime(entry.end_time)}`;
+      pdf.setFontSize(8.5);
+      pdf.setTextColor(37, 99, 235);
+      const brandLabel = "ACADEMIC";
+      pdf.text(brandLabel, marginX + 4.2, headerTop + 2.7);
 
       pdf.setFont("helvetica", "normal");
-      pdf.setTextColor(51, 65, 85);
+      pdf.setTextColor(100, 116, 139);
+      pdf.text(
+        "  ·  WEEKLY TIMETABLE",
+        marginX + 4.2 + pdf.getTextWidth(brandLabel) + 0.5,
+        headerTop + 2.7
+      );
 
-      /*
-       * Keep venue and time on the same bottom row for compact cards.
-       * For larger cards, venue gets its own line while time remains
-       * anchored to the bottom-right. This prevents the two fields
-       * from overlapping even when several classes share a day.
-       */
-      if (entry.venue) {
-        pdf.setFontSize(height < 16 ? 4.8 : 5.4);
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(16);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text("Semester Timetable", marginX, headerTop + 10.2);
 
-        const venueLabel = `Venue: ${entry.venue}`;
-        const availableVenueWidth = Math.max(
-          width - 3.6 -
-            pdf.getTextWidth(timeLabel) -
-            3,
-          8
+      const metaParts = [semester.name];
+      if (academicYear) {
+        metaParts.push(`Academic Year ${academicYear}`);
+      }
+      if (dateRange) {
+        metaParts.push(dateRange);
+      }
+
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(8.8);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(
+        fitText(metaParts.join("  ·  "), contentWidth * 0.65),
+        marginX,
+        headerTop + 16
+      );
+
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(8.5);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(`Exported ${generatedDate}`, pageWidth - marginX, headerTop + 10.2, {
+        align: "right",
+      });
+
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(8);
+      pdf.setTextColor(100, 116, 139);
+      pdf.text(subRightText, pageWidth - marginX, headerTop + 16, {
+        align: "right",
+      });
+
+      pdf.setDrawColor(226, 232, 240);
+      pdf.setLineWidth(0.3);
+      pdf.line(marginX, headerTop + 20, pageWidth - marginX, headerTop + 20);
+
+      pdf.setDrawColor(37, 99, 235);
+      pdf.setLineWidth(0.8);
+      pdf.line(marginX, headerTop + 20, marginX + 26, headerTop + 20);
+    };
+
+    const drawPdfFooter = (pageNum: number) => {
+      pdf.setDrawColor(226, 232, 240);
+      pdf.setLineWidth(0.25);
+      pdf.line(marginX, footerY - 3, pageWidth - marginX, footerY - 3);
+
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(100, 116, 139);
+
+      const footerLeft = [
+        semester.name,
+        dateRange || null,
+        "Weekly Timetable",
+        `Generated ${generatedDate}`,
+      ]
+        .filter(Boolean)
+        .join("  ·  ");
+
+      pdf.text(fitText(footerLeft, contentWidth - 28), marginX, footerY);
+
+      pdf.text(
+        `Page ${pageNum} of ${totalPages}`,
+        pageWidth - marginX,
+        footerY,
+        { align: "right" }
+      );
+    };
+
+    pageSlices.forEach((slice, pageIndex) => {
+      if (pageIndex > 0) {
+        pdf.addPage();
+      }
+
+      const sliceHours = Math.max(1, (slice.endMinutes - slice.startMinutes) / 60);
+      const hourHeight = Math.min(18, availableBodyHeight / sliceHours);
+      const sliceGridBottom = bodyTop + sliceHours * hourHeight;
+      const sliceMinutes = Math.max(60, slice.endMinutes - slice.startMinutes);
+      const timeToY = (minutes: number) =>
+        bodyTop +
+        ((minutes - slice.startMinutes) / sliceMinutes) *
+          (sliceHours * hourHeight);
+
+      const rightSubtext =
+        pageSlices.length > 1
+          ? `${allEntries.length} ${
+              allEntries.length === 1 ? "class" : "classes"
+            } · ${scheduledCourseCount} ${
+              scheduledCourseCount === 1 ? "course" : "courses"
+            } · ${formatPdfTime(
+              `${String(Math.floor(slice.startMinutes / 60)).padStart(2, "0")}:00`
+            )} – ${formatPdfTime(
+              `${String(Math.floor(slice.endMinutes / 60)).padStart(2, "0")}:00`
+            )}`
+          : `${allEntries.length} ${
+              allEntries.length === 1 ? "class" : "classes"
+            } · ${scheduledCourseCount} ${
+              scheduledCourseCount === 1 ? "course" : "courses"
+            }${
+              pdfConflicts.pairs.length > 0
+                ? ` · ${pdfConflicts.pairs.length} ${
+                    pdfConflicts.pairs.length === 1 ? "conflict" : "conflicts"
+                  }`
+                : ""
+            }`;
+
+      drawPdfHeader(rightSubtext);
+
+      // =========================================================
+      // HOURLY BANDS & TIME COLUMN BACKDROP
+      // =========================================================
+
+      let rowIndex = 0;
+      for (
+        let minutes = slice.startMinutes;
+        minutes < slice.endMinutes;
+        minutes += 60
+      ) {
+        const y = timeToY(minutes);
+        const nextY = timeToY(Math.min(minutes + 60, slice.endMinutes));
+        const rowHeight = nextY - y;
+
+        if (rowIndex % 2 === 1) {
+          pdf.setFillColor(248, 250, 252);
+          pdf.rect(
+            marginX + timeColumnWidth,
+            y,
+            gridBodyWidth,
+            rowHeight,
+            "F"
+          );
+        }
+
+        pdf.setFillColor(248, 250, 252);
+        pdf.rect(marginX, y, timeColumnWidth, rowHeight, "F");
+        rowIndex += 1;
+      }
+
+      // =========================================================
+      // TABLE HEADER ROW
+      // =========================================================
+
+      pdf.setFillColor(241, 245, 249);
+      pdf.rect(marginX, gridTop, contentWidth, dayHeaderHeight, "F");
+
+      pdf.setDrawColor(37, 99, 235);
+      pdf.setLineWidth(0.55);
+      pdf.line(marginX, gridTop, pageWidth - marginX, gridTop);
+
+      pdf.setDrawColor(203, 213, 225);
+      pdf.setLineWidth(0.3);
+      pdf.line(marginX, bodyTop, pageWidth - marginX, bodyTop);
+
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(8);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text("TIME", marginX + timeColumnWidth / 2, gridTop + 5.8, {
+        align: "center",
+      });
+
+      days.forEach((day, index) => {
+        const x = dayColumnStarts[index];
+        const colW = dayColumnWidths[index];
+
+        pdf.setTextColor(15, 23, 42);
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(8.2);
+        pdf.text(
+          day.label.toUpperCase(),
+          x + colW / 2,
+          gridTop + 5.8,
+          { align: "center" }
         );
 
-        const venueLines = pdf.splitTextToSize(
-          venueLabel,
-          availableVenueWidth
-        ) as string[];
+        pdf.setDrawColor(226, 232, 240);
+        pdf.setLineWidth(0.25);
+        pdf.line(x, gridTop, x, bodyTop);
+      });
 
-        if (height >= 16) {
+      // =========================================================
+      // HORIZONTAL & VERTICAL GRID LINES + TIME LABELS
+      // =========================================================
+
+      for (
+        let minutes = slice.startMinutes;
+        minutes <= slice.endMinutes;
+        minutes += 60
+      ) {
+        const y = timeToY(minutes);
+
+        pdf.setDrawColor(
+          minutes === slice.startMinutes || minutes === slice.endMinutes
+            ? 203
+            : 226,
+          minutes === slice.startMinutes || minutes === slice.endMinutes
+            ? 213
+            : 232,
+          minutes === slice.startMinutes || minutes === slice.endMinutes
+            ? 225
+            : 240
+        );
+        pdf.setLineWidth(
+          minutes === slice.startMinutes || minutes === slice.endMinutes
+            ? 0.3
+            : 0.2
+        );
+
+        pdf.line(marginX, y, pageWidth - marginX, y);
+
+        if (minutes < slice.endMinutes) {
+          pdf.setTextColor(71, 85, 105);
+          pdf.setFont("helvetica", "bold");
+          pdf.setFontSize(7.2);
+
           pdf.text(
-            venueLines.slice(0, 1),
-            textX,
-            y + 8.2
-          );
-        } else {
-          pdf.text(
-            venueLines.slice(0, 1),
-            textX,
-            y + height - 1.8
+            formatPdfTime(
+              `${String(Math.floor(minutes / 60)).padStart(2, "0")}:00`
+            ),
+            marginX + timeColumnWidth / 2,
+            y + 4.1,
+            { align: "center" }
           );
         }
       }
 
-      pdf.setFont("helvetica", "normal");
-      pdf.setFontSize(height < 16 ? 4.8 : 5.2);
-      pdf.setTextColor(51, 65, 85);
+      for (let index = 0; index <= days.length; index += 1) {
+        const x =
+          index < days.length ? dayColumnStarts[index] : pageWidth - marginX;
 
-      pdf.text(
-        timeLabel,
-        rightX,
-        y + height - 1.8,
-        { align: "right" }
-      );
+        pdf.setDrawColor(
+          index === 0 ? 203 : 226,
+          index === 0 ? 213 : 232,
+          index === 0 ? 225 : 240
+        );
+        pdf.setLineWidth(index === 0 ? 0.3 : 0.2);
+        pdf.line(x, bodyTop, x, sliceGridBottom);
+      }
+
+      // =========================================================
+      // COURSE BLOCKS FOR THIS PAGE SLICE
+      // =========================================================
+
+      type SliceCardItem = {
+        entry: TimetableEntry;
+        course: TimetableCourse;
+        clippedStart: number;
+        clippedEnd: number;
+        isContinuedFromPrev: boolean;
+        continuesToNext: boolean;
+        x: number;
+        width: number;
+        laneCount: number;
+      };
+
+      const sliceCards: SliceCardItem[] = [];
+
+      for (const entry of allEntries) {
+        const dayIndex = days.findIndex(
+          (day) => day.value === entry.day_of_week
+        );
+        if (dayIndex < 0) {
+          continue;
+        }
+
+        const course = timetableCourses.find(
+          (item) => item.id === entry.course_id
+        );
+        if (!course) {
+          continue;
+        }
+
+        const startMinutes = timeToMinutes(entry.start_time);
+        const endMinutes = timeToMinutes(entry.end_time);
+        if (
+          endMinutes <= startMinutes ||
+          endMinutes <= slice.startMinutes ||
+          startMinutes >= slice.endMinutes
+        ) {
+          continue;
+        }
+
+        const clippedStart = Math.max(startMinutes, slice.startMinutes);
+        const clippedEnd = Math.min(endMinutes, slice.endMinutes);
+        const overlap = laneInfo.get(entry.id) ?? {
+          lane: 0,
+          laneCount: 1,
+        };
+
+        const laneGap = overlap.laneCount > 2 ? 0.9 : 1.2;
+        const dayX = dayColumnStarts[dayIndex];
+        const dayColW = dayColumnWidths[dayIndex];
+        const usableWidth = dayColW - laneGap * (overlap.laneCount + 1);
+        const laneWidth = usableWidth / overlap.laneCount;
+
+        sliceCards.push({
+          entry,
+          course,
+          clippedStart,
+          clippedEnd,
+          isContinuedFromPrev: startMinutes < slice.startMinutes,
+          continuesToNext: endMinutes > slice.endMinutes,
+          x: dayX + laneGap + overlap.lane * (laneWidth + laneGap),
+          width: laneWidth,
+          laneCount: overlap.laneCount,
+        });
+      }
+
+      for (const item of sliceCards) {
+        const {
+          entry,
+          course,
+          clippedStart,
+          clippedEnd,
+          isContinuedFromPrev,
+          continuesToNext,
+          x,
+          width,
+          laneCount,
+        } = item;
+
+        const overlappingLaterStarts = sliceCards
+          .filter(
+            (other) =>
+              other.entry.id !== entry.id &&
+              other.entry.day_of_week === entry.day_of_week &&
+              other.clippedStart >= clippedEnd &&
+              other.x < x + width - 0.1 &&
+              other.x + other.width > x + 0.1
+          )
+          .map((other) => other.clippedStart);
+
+        const nextStartMinutes =
+          overlappingLaterStarts.length > 0
+            ? Math.min(...overlappingLaterStarts)
+            : slice.endMinutes;
+
+        const rawTop = timeToY(clippedStart);
+        const rawBottom = timeToY(clippedEnd);
+        const rawSlotHeight = rawBottom - rawTop;
+        const gapY = Math.min(0.8, Math.max(0.35, rawSlotHeight * 0.12));
+
+        const y = rawTop + gapY;
+        const naturalHeight = Math.max(2.0, rawSlotHeight - gapY * 2);
+        const maxSpaceBeforeNext = Math.max(
+          2.0,
+          timeToY(nextStartMinutes) - y - gapY
+        );
+        const maxBeforeBottom = Math.max(2.0, sliceGridBottom - y - 0.4);
+        const height = Math.min(
+          Math.max(naturalHeight, 8.5),
+          maxSpaceBeforeNext,
+          maxBeforeBottom
+        );
+
+        const isConflicting = pdfConflicts.conflictingEntryIds.has(entry.id);
+        const palette = coursePaletteMap.get(entry.course_id) ?? {
+          fill: [241, 245, 249] as [number, number, number],
+          accent: [100, 116, 139] as [number, number, number],
+          title: [15, 23, 42] as [number, number, number],
+        };
+
+        pdf.setFillColor(palette.fill[0], palette.fill[1], palette.fill[2]);
+        if (isConflicting) {
+          pdf.setDrawColor(217, 119, 6);
+          pdf.setLineWidth(0.35);
+        } else {
+          pdf.setDrawColor(
+            palette.accent[0],
+            palette.accent[1],
+            palette.accent[2]
+          );
+          pdf.setLineWidth(0.22);
+        }
+
+        const radius = Math.min(1.4, height * 0.35);
+        pdf.roundedRect(x, y, width, height, radius, radius, "FD");
+
+        // Crisp left accent stripe inside card (amber when conflicting)
+        if (isConflicting) {
+          pdf.setFillColor(217, 119, 6);
+        } else {
+          pdf.setFillColor(
+            palette.accent[0],
+            palette.accent[1],
+            palette.accent[2]
+          );
+        }
+        pdf.roundedRect(
+          x + 0.25,
+          y + Math.min(0.4, height * 0.12),
+          1.1,
+          Math.max(height - Math.min(0.8, height * 0.24), 1.2),
+          0.4,
+          0.4,
+          "F"
+        );
+
+        const padLeft = laneCount > 1 ? 2.0 : 2.6;
+        const padRight = laneCount > 1 ? 1.4 : 2.0;
+        const textX = x + padLeft;
+        const rightX = x + width - padRight;
+        const innerWidth = Math.max(rightX - textX, 5);
+
+        const startFormatted = formatPdfTime(entry.start_time);
+        const endFormatted = formatPdfTime(entry.end_time);
+        const timeLabel = `${startFormatted} – ${endFormatted}`;
+        const compactTimeLabel = `${startFormatted.replace(" ", "")}-${endFormatted.replace(" ", "")}`;
+        const codeSuffix = isContinuedFromPrev
+          ? " (cont.)"
+          : continuesToNext
+            ? " (cont. ->)"
+            : "";
+
+        if (height < 6.5) {
+          // Ultra-short block (e.g. 15-30 min adjacent to another class)
+          const compactFontSize = Math.max(4.0, Math.min(5.6, height * 1.35));
+          const baseY = y + height / 2 + compactFontSize * 0.12;
+
+          pdf.setFont("helvetica", "bold");
+          pdf.setFontSize(compactFontSize);
+          pdf.setTextColor(palette.title[0], palette.title[1], palette.title[2]);
+
+          const shortTime =
+            pdf.getTextWidth(timeLabel) <= innerWidth * 0.55
+              ? timeLabel
+              : compactTimeLabel;
+          const timeWidth = pdf.getTextWidth(shortTime);
+
+          if (innerWidth - timeWidth >= 8) {
+            const codeText = fitText(
+              `${course.code}${codeSuffix}`,
+              innerWidth - timeWidth - 2
+            );
+            pdf.text(codeText, textX, baseY);
+            pdf.setFont("helvetica", "normal");
+            pdf.setTextColor(51, 65, 85);
+            pdf.text(shortTime, rightX, baseY, { align: "right" });
+          } else {
+            pdf.text(
+              fitText(`${course.code} · ${shortTime}`, innerWidth),
+              textX,
+              baseY
+            );
+          }
+          continue;
+        }
+
+        // Compact narrow lane mode: prioritize course code and clear start/end times
+        const isNarrowLane = laneCount > 1 || width < 26;
+        const isCompactHeight = height < 12.5;
+        const codeFontSize = isNarrowLane ? 6.8 : isCompactHeight ? 7.0 : 7.8;
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(codeFontSize);
+        pdf.setTextColor(palette.title[0], palette.title[1], palette.title[2]);
+        pdf.text(
+          fitText(`${course.code}${codeSuffix}`, innerWidth),
+          textX,
+          y + (isCompactHeight ? 3.2 : 3.7)
+        );
+
+        if (isNarrowLane) {
+          // Keep narrow overlapping cards clean: code + time (2 stacked lines if needed)
+          const timeSize = width < 18 ? 4.8 : 5.4;
+          pdf.setFont("helvetica", "normal");
+          pdf.setFontSize(timeSize);
+          pdf.setTextColor(51, 65, 85);
+
+          const singleLineTime =
+            pdf.getTextWidth(timeLabel) <= innerWidth
+              ? timeLabel
+              : compactTimeLabel;
+
+          if (
+            pdf.getTextWidth(singleLineTime) > innerWidth &&
+            height >= 12.5
+          ) {
+            pdf.text(
+              fitText(startFormatted, innerWidth),
+              textX,
+              y + height - 4.4
+            );
+            pdf.text(
+              fitText(`– ${endFormatted}`, innerWidth),
+              textX,
+              y + height - 1.7
+            );
+          } else {
+            pdf.text(
+              fitText(singleLineTime, innerWidth),
+              textX,
+              y + height - 1.8
+            );
+          }
+          continue;
+        }
+
+        // Standard-width card: code + course name + venue + time
+        if (!isCompactHeight && course.name) {
+          pdf.setFont("helvetica", "normal");
+          pdf.setFontSize(6.5);
+          pdf.setTextColor(30, 41, 59);
+
+          const rawLines = pdf.splitTextToSize(
+            course.name.trim(),
+            innerWidth
+          ) as string[];
+
+          if (height >= 21 && rawLines.length > 1) {
+            pdf.text(rawLines[0], textX, y + 7.1);
+            const secondLine =
+              rawLines.length > 2
+                ? fitText(`${rawLines[1]}...`, innerWidth)
+                : fitText(rawLines[1], innerWidth);
+            pdf.text(secondLine, textX, y + 10.1);
+          } else {
+            pdf.text(fitText(course.name, innerWidth), textX, y + 7.1);
+          }
+        }
+
+        let metaFontSize = height >= 13 ? 5.8 : 5.1;
+        pdf.setFont("helvetica", "normal");
+        pdf.setFontSize(metaFontSize);
+        pdf.setTextColor(51, 65, 85);
+
+        const displayTimeLabel =
+          pdf.getTextWidth(timeLabel) <= innerWidth
+            ? timeLabel
+            : compactTimeLabel;
+        if (pdf.getTextWidth(displayTimeLabel) > innerWidth && metaFontSize > 4.4) {
+          metaFontSize = 4.4;
+          pdf.setFontSize(metaFontSize);
+        }
+
+        const fittedTime = fitText(displayTimeLabel, innerWidth);
+        const timeWidth = pdf.getTextWidth(fittedTime);
+        const footerBaseline = y + height - (isCompactHeight ? 1.4 : 1.8);
+
+        if (height >= 18 && entry.venue) {
+          const venueText = fitText(`Venue: ${entry.venue}`, innerWidth);
+          pdf.text(venueText, textX, y + height - 4.7);
+          pdf.text(fittedTime, textX, footerBaseline);
+        } else if (entry.venue && innerWidth - timeWidth >= 10) {
+          const availableVenueWidth = innerWidth - timeWidth - 2;
+          const venueText = fitText(entry.venue, availableVenueWidth);
+          if (venueText) {
+            pdf.text(venueText, textX, footerBaseline);
+          }
+          pdf.text(fittedTime, rightX, footerBaseline, { align: "right" });
+        } else {
+          pdf.text(fittedTime, rightX, footerBaseline, { align: "right" });
+        }
+      }
+
+      // =========================================================
+      // OUTER GRID BORDER & FOOTER
+      // =========================================================
+
+      pdf.setDrawColor(148, 163, 184);
+      pdf.setLineWidth(0.35);
+      pdf.rect(marginX, gridTop, contentWidth, sliceGridBottom - gridTop);
+
+      drawPdfFooter(pageIndex + 1);
+    });
+
+    // =========================================================
+    // CLASS REFERENCE PAGES (WHEN OVERLAPPING / COMPACT CARDS EXIST)
+    // =========================================================
+
+    if (hasOverlappingClasses) {
+      const tableTop = gridTop;
+      const colWidths = [26, 40, 26, 78, 52, contentWidth - 222];
+      const headers = ["DAY", "TIME", "CODE", "COURSE NAME", "VENUE", "STATUS"];
+
+      for (let refPageIdx = 0; refPageIdx < refPageCount; refPageIdx += 1) {
+        pdf.addPage();
+        drawPdfHeader("Complete Class Reference & Overlapping Slots");
+
+        pdf.setFillColor(241, 245, 249);
+        pdf.rect(marginX, tableTop, contentWidth, refHeaderHeight, "F");
+        pdf.setDrawColor(37, 99, 235);
+        pdf.setLineWidth(0.55);
+        pdf.line(marginX, tableTop, pageWidth - marginX, tableTop);
+
+        let colX = marginX;
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(7.5);
+        pdf.setTextColor(71, 85, 105);
+        headers.forEach((heading, idx) => {
+          pdf.text(heading, colX + 2.5, tableTop + 5.6);
+          colX += colWidths[idx];
+        });
+
+        pdf.setDrawColor(203, 213, 225);
+        pdf.setLineWidth(0.25);
+        pdf.line(
+          marginX,
+          tableTop + refHeaderHeight,
+          pageWidth - marginX,
+          tableTop + refHeaderHeight
+        );
+
+        let rowY = tableTop + refHeaderHeight;
+        const chunk = sortedRefEntries.slice(
+          refPageIdx * rowsPerRefPage,
+          (refPageIdx + 1) * rowsPerRefPage
+        );
+
+        chunk.forEach((entry, idx) => {
+          const course = timetableCourses.find(
+            (item) => item.id === entry.course_id
+          );
+          const dayLabel =
+            days.find((d) => d.value === entry.day_of_week)?.label ?? "—";
+          const isConflicting = pdfConflicts.conflictingEntryIds.has(entry.id);
+
+          if (isConflicting) {
+            pdf.setFillColor(255, 251, 235);
+            pdf.rect(marginX, rowY, contentWidth, refRowHeight, "F");
+          } else if (idx % 2 === 1) {
+            pdf.setFillColor(248, 250, 252);
+            pdf.rect(marginX, rowY, contentWidth, refRowHeight, "F");
+          }
+
+          const values = [
+            dayLabel,
+            `${formatPdfTime(entry.start_time)} – ${formatPdfTime(entry.end_time)}`,
+            course?.code ?? "—",
+            course?.name ?? "Unknown Course",
+            entry.venue?.trim() || "—",
+            isConflicting ? "Conflict" : "Scheduled",
+          ];
+
+          let cellX = marginX;
+          values.forEach((val, colIdx) => {
+            pdf.setFont(
+              "helvetica",
+              colIdx === 2 || (colIdx === 5 && isConflicting) ? "bold" : "normal"
+            );
+            pdf.setFontSize(7.4);
+            if (colIdx === 5 && isConflicting) {
+              pdf.setTextColor(180, 83, 9);
+            } else {
+              pdf.setTextColor(30, 41, 59);
+            }
+            pdf.text(
+              fitText(val, colWidths[colIdx] - 5),
+              cellX + 2.5,
+              rowY + 5.4
+            );
+            cellX += colWidths[colIdx];
+          });
+
+          pdf.setDrawColor(226, 232, 240);
+          pdf.setLineWidth(0.2);
+          pdf.line(
+            marginX,
+            rowY + refRowHeight,
+            pageWidth - marginX,
+            rowY + refRowHeight
+          );
+          rowY += refRowHeight;
+        });
+
+        pdf.setDrawColor(148, 163, 184);
+        pdf.setLineWidth(0.35);
+        pdf.rect(marginX, tableTop, contentWidth, rowY - tableTop);
+
+        drawPdfFooter(pageSlices.length + refPageIdx + 1);
+      }
     }
-
-    // =========================================================
-    // OUTER BORDER
-    // =========================================================
-
-    pdf.setDrawColor(100, 116, 139);
-    pdf.setLineWidth(0.35);
-
-    pdf.rect(
-      marginX,
-      gridTop,
-      pageWidth - marginX * 2,
-      gridBottom - gridTop
-    );
-
-    // =========================================================
-    // FOOTER
-    // =========================================================
-
-    pdf.setDrawColor(226, 232, 240);
-    pdf.setLineWidth(0.2);
-
-    pdf.line(
-      marginX,
-      footerY - 3,
-      pageWidth - marginX,
-      footerY - 3
-    );
-
-    pdf.setFont("helvetica", "normal");
-    pdf.setFontSize(6.5);
-    pdf.setTextColor(100, 116, 139);
-
-    pdf.text(
-      `${semester.name} · Timetable · Generated on ${generatedDate}`,
-      marginX,
-      footerY
-    );
-
-    pdf.text(
-      "Page 1",
-      pageWidth - marginX,
-      footerY,
-      { align: "right" }
-    );
 
     // =========================================================
     // DOWNLOAD
     // =========================================================
 
     const semesterName =
-      sanitizeFileName(semester.name) ||
-      "Current-Semester";
+      sanitizeFileName(semester.name) || "Current-Semester";
 
-    const yearPart = academicYear
-      ? `-${academicYear}`
-      : "";
+    const yearPart = academicYear ? `-${academicYear}` : "";
 
-    pdf.save(
-      `${semesterName}-Timetable${yearPart}.pdf`
-    );
+    pdf.save(`${semesterName}-Timetable${yearPart}.pdf`);
   }
 
   // =========================================================
   // PAGE
   // =========================================================
 
+  if (initialLoading) {
+    return (
+      <main className="flex-1 bg-background">
+        <SemesterSkeleton />
+      </main>
+    );
+  }
+
+  const previousSemesters = semesters.filter((item) => !item.is_active);
+  const currentActiveSemester =
+    semesters.find((item) => item.is_active) ?? null;
+
+  const timetableCourseToDelete = timetableEntryToDelete
+    ? timetableCourses.find(
+        (item) => item.id === timetableEntryToDelete.course_id
+      )
+    : null;
+
   return (
-    <main className="min-h-screen bg-slate-50 px-6 py-10 dark:bg-slate-950">
-
-      <div className="mx-auto w-full max-w-5xl">
-
-        {/* HEADER */}
-
-        <div className="mb-8">
-          <h1 className="text-4xl font-bold text-slate-900 dark:text-slate-100">
-            Semester
-          </h1>
-
-          <p className="mt-2 text-slate-500 dark:text-slate-400">
-            Create, manage, and view your semesters
-          </p>
-        </div>
+    <main className="flex-1 bg-background text-foreground">
+      <PageContainer>
+        <PageHeader
+          eyebrow="Academic timeline"
+          title="Semester"
+          description="Create, manage, and switch semesters, and organize your weekly timetable."
+          badge={
+            semester ? (
+              <StatusBadge variant="active" label={semester.name} />
+            ) : (
+              <StatusBadge variant="inactive" label="No active semester" />
+            )
+          }
+          actions={
+            !editing && !creating && !viewing ? (
+              semester ? (
+                <Link
+                  href="/courses"
+                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted"
+                >
+                  <BookOpenIcon className="h-4 w-4 text-muted" />
+                  <span>Manage courses</span>
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleStartCreating}
+                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90"
+                >
+                  <PlusIcon className="h-4 w-4" />
+                  <span>Create semester</span>
+                </button>
+              )
+            ) : undefined
+          }
+        />
 
         {/* GLOBAL MESSAGE */}
-
         {message && !editing && !creating && !viewing && (
-          <div className="mb-6 rounded-xl bg-slate-100 p-4 text-sm text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+          <AlertBanner
+            variant={messageVariant}
+            className="mb-6"
+            onDismiss={() => setMessage("")}
+          >
             {message}
-          </div>
+          </AlertBanner>
         )}
 
-        {/* =================================================
-            EDIT / CREATE FORM
-        ================================================= */}
-
+        {/* EDIT / CREATE FORM */}
         {editing || creating ? (
           renderSemesterForm()
         ) : viewing ? (
-
-          /* =================================================
-             SEMESTER HISTORY VIEW
-          ================================================= */
-
+          /* SEMESTER HISTORY VIEW */
           <div className="space-y-6">
+            {message && (
+              <AlertBanner
+                variant={messageVariant}
+                onDismiss={() => setMessage("")}
+              >
+                {message}
+              </AlertBanner>
+            )}
 
-            <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900">
-
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-
+            <Card padding="lg">
+              <CardHeader className="mb-6">
                 <div>
-                  <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-                    Semester Details
+                  <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                    Semester details
                   </p>
-
-                  <h2 className="mt-1 text-3xl font-bold text-slate-900 dark:text-slate-100">
+                  <h2 className="mt-1 text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
                     {selectedSemester?.name}
                   </h2>
                 </div>
 
-                <span className="w-fit rounded-full bg-slate-100 px-3 py-1 text-sm font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                  Inactive
-                </span>
+                <StatusBadge variant="inactive" label="Inactive" />
+              </CardHeader>
 
-              </div>
-
-              <div className="mt-6 grid gap-4 sm:grid-cols-2">
-
-                <div className="rounded-xl bg-slate-50 p-4 dark:bg-slate-800">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
-                    Start Date
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="rounded-xl border border-border bg-surface-muted/50 p-4">
+                  <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                    Start date
                   </p>
-
-                  <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
-                    {selectedSemester?.start_date ||
-                      "Not set"}
+                  <p className="mt-1 text-sm font-semibold text-foreground">
+                    {selectedSemester?.start_date || "Not set"}
                   </p>
                 </div>
 
-                <div className="rounded-xl bg-slate-50 p-4 dark:bg-slate-800">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
-                    End Date
+                <div className="rounded-xl border border-border bg-surface-muted/50 p-4">
+                  <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                    End date
                   </p>
-
-                  <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
-                    {selectedSemester?.end_date ||
-                      "Not set"}
+                  <p className="mt-1 text-sm font-semibold text-foreground">
+                    {selectedSemester?.end_date || "Not set"}
                   </p>
                 </div>
-
               </div>
 
               {/* HISTORICAL SUMMARY */}
-
               <div className="mt-6">
-                <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                  Semester Summary
+                <h3 className="text-sm font-semibold uppercase tracking-wider text-muted">
+                  Semester summary
                 </h3>
 
-                <div className="mt-4 grid gap-4 sm:grid-cols-3">
-
-                  {/* COURSES */}
-
-                  <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      Courses
-                    </p>
-
-                    <p className="mt-2 text-3xl font-bold text-slate-900 dark:text-slate-100">
+                <div className="mt-3 grid gap-4 sm:grid-cols-3">
+                  <div className="rounded-xl border border-border bg-surface-muted/40 p-4">
+                    <p className="text-xs font-medium text-muted">Courses</p>
+                    <p className="mt-1.5 text-2xl font-semibold tracking-tight text-foreground">
                       {selectedCourses.length}
                     </p>
                   </div>
 
-                  {/* TOTAL ABSENCES */}
-
-                  <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      Total Absences
+                  <div className="rounded-xl border border-border bg-surface-muted/40 p-4">
+                    <p className="text-xs font-medium text-muted">
+                      Total absences
                     </p>
-
-                    <p className="mt-2 text-3xl font-bold text-slate-900 dark:text-slate-100">
+                    <p className="mt-1.5 text-2xl font-semibold tracking-tight text-foreground">
                       {getSelectedTotalAbsences()}
                     </p>
                   </div>
 
-                  {/* TOTAL ALLOWED */}
-
-                  <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      Total Allowed
+                  <div className="rounded-xl border border-border bg-surface-muted/40 p-4">
+                    <p className="text-xs font-medium text-muted">
+                      Total allowed
                     </p>
-
-                    <p className="mt-2 text-3xl font-bold text-slate-900 dark:text-slate-100">
+                    <p className="mt-1.5 text-2xl font-semibold tracking-tight text-foreground">
                       {getSelectedTotalAllowedAbsences()}
                     </p>
                   </div>
-
                 </div>
               </div>
 
-              <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-
+              <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
                 <button
                   type="button"
                   onClick={handleCloseView}
-                  className="rounded-xl border border-slate-300 px-5 py-3 font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface px-5 py-2.5 text-sm font-medium text-foreground transition hover:bg-surface-muted"
                 >
-                  ← Back
+                  <ArrowLeftIcon className="h-4 w-4" />
+                  <span>Back</span>
                 </button>
 
                 {selectedSemester && (
                   <button
                     type="button"
-                    onClick={() =>
-                      handleActivateSemester(
-                        selectedSemester
-                      )
-                    }
-                    disabled={
-                      activatingId ===
-                      selectedSemester.id
-                    }
-                    className="rounded-xl bg-slate-900 px-5 py-3 font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                    onClick={() => requestActivateSemester(selectedSemester)}
+                    disabled={activatingId === selectedSemester.id}
+                    className="inline-flex min-h-11 items-center justify-center rounded-xl bg-brand px-5 py-2.5 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {activatingId ===
-                    selectedSemester.id
+                    {activatingId === selectedSemester.id
                       ? "Activating..."
-                      : "Activate Semester"}
+                      : "Activate semester"}
                   </button>
                 )}
-
               </div>
-            </div>
+            </Card>
 
             {/* COURSES IN OLD SEMESTER */}
-
-            <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900">
-
-              <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-                Courses
-              </h2>
-
-              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                Courses belonging to this semester
-              </p>
+            <Card padding="lg">
+              <div className="mb-5">
+                <CardTitle>Courses</CardTitle>
+                <p className="mt-1 text-sm text-muted">
+                  Courses belonging to this semester
+                </p>
+              </div>
 
               {selectedCourses.length === 0 ? (
-                <div className="mt-5 rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                <div className="rounded-xl border border-dashed border-border bg-surface-muted/50 p-6 text-center">
+                  <p className="text-sm text-muted">
                     No courses were added to this semester.
                   </p>
                 </div>
               ) : (
-                <div className="mt-5 space-y-3">
+                <div className="grid gap-3 md:grid-cols-2">
+                  {selectedCourses.map((course) => {
+                    const absenceCount = getCourseAbsenceCount(course.id);
+                    const remaining = Math.max(
+                      course.max_absences - absenceCount,
+                      0
+                    );
 
-                  {selectedCourses.map(
-                    (course) => {
-                      const absenceCount =
-                        getCourseAbsenceCount(
-                          course.id
-                        );
-
-                      const remaining =
-                        Math.max(
-                          course.max_absences -
-                            absenceCount,
-                          0
-                        );
-
-                      return (
-                        <div
-                          key={course.id}
-                          className="rounded-xl border border-slate-200 p-5 dark:border-slate-700 dark:bg-slate-800"
-                        >
-
-                          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-
-                            <div>
-                              <h3 className="font-semibold text-slate-900 dark:text-slate-100">
-                                {course.name}
-                              </h3>
-
-                              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                                Code: {course.code}
+                    return (
+                      <div
+                        key={course.id}
+                        className="rounded-xl border border-border bg-surface-muted/40 p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-semibold text-foreground sm:text-base">
+                              {course.name}
+                            </h3>
+                            <p className="mt-0.5 font-mono text-xs text-muted">
+                              {course.code}
+                            </p>
+                            {course.instructor && (
+                              <p className="mt-1 text-xs text-muted">
+                                Instructor: {course.instructor}
                               </p>
-
-                              {course.instructor && (
-                                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                                  Instructor:{" "}
-                                  {course.instructor}
-                                </p>
-                              )}
-                            </div>
-
-                            <span className="w-fit rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                              {absenceCount}{" "}
-                              {absenceCount === 1
-                                ? "absence"
-                                : "absences"}
-                            </span>
-
+                            )}
                           </div>
 
-                          <div className="mt-4 grid gap-3 sm:grid-cols-3">
-
-                            <div>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">
-                                Maximum
-                              </p>
-
-                              <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
-                                {course.max_absences}
-                              </p>
-                            </div>
-
-                            <div>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">
-                                Taken
-                              </p>
-
-                              <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
-                                {absenceCount}
-                              </p>
-                            </div>
-
-                            <div>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">
-                                Remaining
-                              </p>
-
-                              <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
-                                {remaining}
-                              </p>
-                            </div>
-
-                          </div>
-
+                          <StatusBadge
+                            variant="neutral"
+                            label={`${absenceCount} ${
+                              absenceCount === 1 ? "absence" : "absences"
+                            }`}
+                            showDot={false}
+                            size="sm"
+                          />
                         </div>
-                      );
-                    }
-                  )}
 
+                        <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl border border-border bg-surface p-2.5 text-center">
+                          <div>
+                            <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                              Maximum
+                            </p>
+                            <p className="mt-0.5 text-sm font-semibold text-foreground">
+                              {course.max_absences}
+                            </p>
+                          </div>
+
+                          <div className="border-x border-border">
+                            <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                              Taken
+                            </p>
+                            <p className="mt-0.5 text-sm font-semibold text-foreground">
+                              {absenceCount}
+                            </p>
+                          </div>
+
+                          <div>
+                            <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                              Remaining
+                            </p>
+                            <p className="mt-0.5 text-sm font-semibold text-foreground">
+                              {remaining}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
-
-            </div>
+            </Card>
           </div>
-
         ) : (
-
-          /* =================================================
-             NORMAL SEMESTER PAGE
-          ================================================= */
-
-          <div className="space-y-8">
-
+          /* NORMAL SEMESTER PAGE */
+          <div className="space-y-6">
             {/* ACTIVE SEMESTER */}
-
             {semester ? (
-              <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900">
-
-                <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-
+              <Card padding="lg">
+                <CardHeader className="mb-6">
                   <div>
-                    <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-                      Current Semester
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                      Current semester
                     </p>
-
-                    <h2 className="mt-1 text-3xl font-semibold text-slate-900 dark:text-slate-100">
+                    <h2 className="mt-1 text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
                       {semester.name}
                     </h2>
                   </div>
 
-                  <span className="w-fit rounded-full bg-green-100 px-3 py-1 text-sm font-medium text-green-700 dark:bg-green-950 dark:text-green-300">
-                    Active
-                  </span>
+                  <StatusBadge variant="active" label="Active" />
+                </CardHeader>
 
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <div className="rounded-xl border border-border bg-surface-muted/50 p-4">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                      Start date
+                    </p>
+                    <p className="mt-1 text-sm font-semibold text-foreground">
+                      {semester.start_date || "Not set"}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-border bg-surface-muted/50 p-4">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                      End date
+                    </p>
+                    <p className="mt-1 text-sm font-semibold text-foreground">
+                      {semester.end_date || "Not set"}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-border bg-surface-muted/50 p-4">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                      Scheduled classes
+                    </p>
+                    <p className="mt-1 text-sm font-semibold text-foreground">
+                      {timetableEntries.length}{" "}
+                      {timetableEntries.length === 1 ? "class" : "classes"}
+                    </p>
+                  </div>
                 </div>
 
-                <div className="mt-6 grid gap-4 sm:grid-cols-3">
-
-                  <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      Start Date
-                    </p>
-
-                    <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
-                      {semester.start_date ||
-                        "Not set"}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      End Date
-                    </p>
-
-                    <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
-                      {semester.end_date ||
-                        "Not set"}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      Status
-                    </p>
-
-                    <p className="mt-1 font-medium text-green-600 dark:text-green-400">
-                      Active
-                    </p>
-                  </div>
-
-                </div>
-
-                <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-
+                <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
                   <button
                     type="button"
                     onClick={handleStartEdit}
                     disabled={loading}
-                    className="flex-1 rounded-xl bg-slate-900 px-4 py-3 font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                    className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2.5 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    Edit Semester
+                    <PencilIcon className="h-4 w-4" />
+                    <span>Edit semester</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={handleEndSemester}
+                    onClick={requestEndSemester}
                     disabled={loading}
-                    className="flex-1 rounded-xl border border-red-300 px-4 py-3 font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950"
+                    className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-red-500/25 bg-surface px-4 py-2.5 text-sm font-medium text-red-600 transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400"
                   >
-                    {loading
-                      ? "Ending..."
-                      : "End Semester"}
+                    {loading ? "Ending..." : "End semester"}
                   </button>
-
                 </div>
 
-                {/* =================================================
-                    CURRENT SEMESTER TIMETABLE
-                ================================================= */}
-
-                <div className="mt-8 border-t border-slate-200 pt-8 dark:border-slate-700">
-
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-
+                {/* CURRENT SEMESTER TIMETABLE */}
+                <div className="mt-8 border-t border-border pt-8">
+                  <CardHeader>
                     <div>
-                      <h3 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-                        Current Semester Timetable
-                      </h3>
-
-                      <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                      <CardTitle>Current Semester Timetable</CardTitle>
+                      <p className="mt-1 text-sm text-muted">
                         Manage your weekly class schedule.
                       </p>
                     </div>
@@ -2436,16 +3626,17 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
                         type="button"
                         onClick={exportTimetableToPdf}
                         disabled={
-                          timetableLoading ||
-                          timetableEntries.length === 0
+                          timetableLoading || timetableEntries.length === 0
                         }
-                        className="rounded-xl border border-slate-300 px-5 py-3 font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        Export PDF
+                        <DownloadIcon className="h-4 w-4 text-muted" />
+                        <span>Export PDF</span>
                       </button>
 
                       <button
                         type="button"
+                        disabled={Boolean(pendingOperation)}
                         onClick={() => {
                           if (showTimetableForm) {
                             handleCancelTimetableForm();
@@ -2455,21 +3646,107 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
                             setMessage("");
                           }
                         }}
-                        className="rounded-xl bg-slate-900 px-5 py-3 font-medium text-white transition hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                        className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {showTimetableForm
-                          ? "Close"
-                          : "+ Add Class"}
+                        {showTimetableForm ? (
+                          <>
+                            <XIcon className="h-4 w-4" />
+                            <span>Close</span>
+                          </>
+                        ) : (
+                          <>
+                            <PlusIcon className="h-4 w-4" />
+                            <span>Add class</span>
+                          </>
+                        )}
                       </button>
                     </div>
+                  </CardHeader>
 
-                  </div>
+                  {pendingOperation && (
+                    <AlertBanner
+                      variant="warning"
+                      title="Unresolved timetable save pending"
+                      className="mt-5"
+                    >
+                      <p>
+                        A previous{" "}
+                        {pendingOperation.mode === "edit"
+                          ? "timetable update"
+                          : "timetable creation"}{" "}
+                        ({pendingOperation.extraRows.length + (pendingOperation.primaryRow ? 1 : 0)}{" "}
+                        {pendingOperation.extraRows.length + (pendingOperation.primaryRow ? 1 : 0) === 1
+                          ? "slot"
+                          : "slots"}
+                        ) could not be confirmed on the server. New timetable
+                        changes are locked until this save is verified or
+                        completed so duplicate classes cannot be created.
+                      </p>
+
+                      {!pendingStorageAvailable && (
+                        <p className="mt-2 font-medium text-amber-800 dark:text-amber-300">
+                          Browser storage is unavailable in this session. Avoid
+                          closing or refreshing this tab until reconciliation
+                          completes.
+                        </p>
+                      )}
+
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={reconcilingPending}
+                          onClick={() =>
+                            void reconcilePendingOperation(
+                              pendingOperation,
+                              "manual"
+                            )
+                          }
+                          className="inline-flex min-h-9 items-center justify-center rounded-xl border border-border-strong bg-surface px-3.5 py-1.5 text-xs font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {reconcilingPending
+                            ? "Checking..."
+                            : "Check server & reconcile"}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={reconcilingPending}
+                          onClick={() =>
+                            void retryPendingOperation(pendingOperation)
+                          }
+                          className="inline-flex min-h-9 items-center justify-center rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                        >
+                          {reconcilingPending
+                            ? "Saving..."
+                            : "Retry pending save"}
+                        </button>
+
+                        {pendingOperation.mode === "edit" &&
+                          pendingOperation.originalSnapshot && (
+                            <button
+                              type="button"
+                              disabled={reconcilingPending}
+                              onClick={() =>
+                                void restoreOriginalFromPendingEdit(
+                                  pendingOperation
+                                )
+                              }
+                              className="inline-flex min-h-9 items-center justify-center rounded-xl border border-red-500/30 bg-surface px-3.5 py-1.5 text-xs font-medium text-red-600 transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400"
+                            >
+                              Restore original class
+                            </button>
+                          )}
+                      </div>
+                    </AlertBanner>
+                  )}
 
                   {showTimetableForm && (
                     <TimetableForm
                       key={editingTimetableEntry?.id ?? "new"}
                       courses={activeCourses}
+                      existingEntries={timetableEntries}
                       initialEntry={editingTimetableEntry}
+                      unresolvedSaveLocked={Boolean(pendingOperation)}
                       onSubmit={handleTimetableSubmit}
                       onCancel={handleCancelTimetableForm}
                     />
@@ -2477,180 +3754,202 @@ const [editingTimetableEntry, setEditingTimetableEntry] =
 
                   <div className="mt-6">
                     {timetableLoading ? (
-                      <div className="rounded-xl bg-slate-50 p-6 text-center dark:bg-slate-800">
-                        <p className="text-sm text-slate-500 dark:text-slate-400">
-                          Loading timetable...
-                        </p>
+                      <div
+                        role="status"
+                        aria-label="Loading timetable"
+                        className="space-y-3 rounded-2xl border border-border bg-surface-muted/40 p-5"
+                      >
+                        <Skeleton className="h-10 w-full rounded-xl" />
+                        <Skeleton className="h-56 w-full rounded-xl" />
                       </div>
                     ) : (
                       <TimetableGrid
                         entries={timetableEntries}
                         courses={timetableCourses}
                         onEdit={handleEditTimetable}
-                        onDelete={handleDeleteTimetable}
+                        onDelete={requestDeleteTimetable}
                       />
                     )}
                   </div>
-
                 </div>
-
-              </div>
+              </Card>
             ) : (
               /* NO ACTIVE SEMESTER */
+              <Card padding="lg" className="text-center">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-surface-muted text-muted-strong">
+                  <CalendarIcon className="h-6 w-6" />
+                </div>
 
-              <div className="rounded-2xl bg-white p-8 text-center shadow-sm dark:bg-slate-900">
-
-                <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-                  No Active Semester
+                <h2 className="mt-4 text-xl font-semibold text-foreground">
+                  No active semester
                 </h2>
 
-                <p className="mx-auto mt-3 max-w-lg text-slate-500 dark:text-slate-400">
-                  There is currently no active semester.
-                  Create a new semester or activate one
-                  from your previous semesters.
+                <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-muted">
+                  There is currently no active semester. Create a new semester
+                  or activate one from your previous semesters below.
                 </p>
 
-                <button
-                  type="button"
-                  onClick={handleStartCreating}
-                  className="mt-6 w-full rounded-xl bg-slate-900 px-4 py-3 font-medium text-white transition hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
-                >
-                  Create New Semester
-                </button>
-
-              </div>
+                <div className="mt-6">
+                  <button
+                    type="button"
+                    onClick={handleStartCreating}
+                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-brand px-5 py-2.5 text-sm font-semibold text-brand-foreground shadow-xs transition hover:opacity-90"
+                  >
+                    <PlusIcon className="h-4 w-4" />
+                    <span>Create new semester</span>
+                  </button>
+                </div>
+              </Card>
             )}
 
-            {/* =================================================
-                PREVIOUS SEMESTERS
-            ================================================= */}
-
-            <div className="rounded-2xl bg-white p-8 shadow-sm dark:bg-slate-900">
-
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-
+            {/* PREVIOUS SEMESTERS */}
+            <Card padding="lg">
+              <CardHeader className="mb-5">
                 <div>
-                  <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-                    Previous Semesters
-                  </h2>
-
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                    View your old semesters and reactivate one
-                    if necessary.
+                  <CardTitle>Previous Semesters</CardTitle>
+                  <p className="mt-1 text-sm text-muted">
+                    View your old semesters and reactivate one if necessary.
                   </p>
                 </div>
 
-                <span className="w-fit rounded-full bg-slate-100 px-3 py-1 text-sm font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                  {
-                    semesters.filter(
-                      (item) =>
-                        !item.is_active
-                    ).length
-                  }{" "}
-                  inactive
-                </span>
+                <StatusBadge
+                  variant="neutral"
+                  label={`${previousSemesters.length} inactive`}
+                  showDot={false}
+                  size="sm"
+                />
+              </CardHeader>
 
-              </div>
-
-              {semesters.filter(
-                (item) => !item.is_active
-              ).length === 0 ? (
-                <div className="mt-6 rounded-xl bg-slate-50 p-5 dark:bg-slate-800">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
+              {previousSemesters.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border bg-surface-muted/50 p-6 text-center">
+                  <p className="text-sm text-muted">
                     No previous semesters yet.
                   </p>
                 </div>
               ) : (
-                <div className="mt-6 space-y-4">
-
-                  {semesters
-                    .filter(
-                      (item) =>
-                        !item.is_active
-                    )
-                    .map((oldSemester) => (
-                      <div
-                        key={oldSemester.id}
-                        className="rounded-xl border border-slate-200 p-5 dark:border-slate-700 dark:bg-slate-800"
-                      >
-
-                        <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2">
-
-                              <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                                {oldSemester.name}
-                              </h3>
-
-                              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                                Inactive
-                              </span>
-
-                            </div>
-
-                            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-                              {oldSemester.start_date ||
-                                "No start date"}{" "}
-                              →{" "}
-                              {oldSemester.end_date ||
-                                "No end date"}
-                            </p>
-                          </div>
-
-                          <div className="flex flex-col gap-2 sm:flex-row">
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleViewSemester(
-                                  oldSemester
-                                )
-                              }
-                              disabled={
-                                loading ||
-                                activatingId !== null
-                              }
-                              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700"
-                            >
-                              View
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleActivateSemester(
-                                  oldSemester
-                                )
-                              }
-                              disabled={
-                                loading ||
-                                activatingId !== null
-                              }
-                              className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
-                            >
-                              {activatingId ===
-                              oldSemester.id
-                                ? "Activating..."
-                                : "Activate"}
-                            </button>
-
-                          </div>
-
+                <div className="space-y-3">
+                  {previousSemesters.map((oldSemester) => (
+                    <div
+                      key={oldSemester.id}
+                      className="flex flex-col gap-4 rounded-xl border border-border bg-surface-muted/40 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-semibold text-foreground">
+                            {oldSemester.name}
+                          </h3>
+                          <StatusBadge
+                            variant="inactive"
+                            label="Inactive"
+                            size="sm"
+                          />
                         </div>
 
+                        <p className="mt-1.5 text-xs text-muted">
+                          {oldSemester.start_date || "No start date"} –{" "}
+                          {oldSemester.end_date || "No end date"}
+                        </p>
                       </div>
-                    ))}
 
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <button
+                          type="button"
+                          onClick={() => handleViewSemester(oldSemester)}
+                          disabled={loading || activatingId !== null}
+                          className="inline-flex min-h-9 items-center justify-center rounded-xl border border-border-strong bg-surface px-4 py-2 text-xs font-medium text-foreground transition hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          View
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => requestActivateSemester(oldSemester)}
+                          disabled={loading || activatingId !== null}
+                          className="inline-flex min-h-9 items-center justify-center rounded-xl bg-brand px-4 py-2 text-xs font-semibold text-brand-foreground shadow-xs transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {activatingId === oldSemester.id
+                            ? "Activating..."
+                            : "Activate"}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
-
-            </div>
-
+            </Card>
           </div>
         )}
+      </PageContainer>
 
-      </div>
+      {/* END SEMESTER CONFIRMATION */}
+      <ConfirmDialog
+        open={endDialogOpen}
+        title="End active semester"
+        description={
+          semester
+            ? `Are you sure you want to end "${semester.name}"?\n\nYour courses and absence records will NOT be deleted. The semester will only become inactive.`
+            : ""
+        }
+        variant="danger"
+        confirmLabel="End semester"
+        loading={loading && endDialogOpen}
+        onConfirm={confirmEndSemester}
+        onCancel={() => {
+          if (!loading) {
+            setEndDialogOpen(false);
+          }
+        }}
+      />
+
+      {/* ACTIVATE SEMESTER CONFIRMATION */}
+      <ConfirmDialog
+        open={semesterToActivate !== null}
+        title="Activate semester"
+        description={
+          semesterToActivate
+            ? currentActiveSemester
+              ? `"${currentActiveSemester.name}" is currently active.\n\nActivating "${semesterToActivate.name}" will make "${currentActiveSemester.name}" inactive.\n\nYour courses and absences will be preserved.`
+              : `Activate "${semesterToActivate.name}"?`
+            : ""
+        }
+        confirmLabel="Activate semester"
+        loading={
+          semesterToActivate !== null && activatingId === semesterToActivate.id
+        }
+        onConfirm={confirmActivateSemester}
+        onCancel={() => {
+          if (!activatingId) {
+            setSemesterToActivate(null);
+          }
+        }}
+      />
+
+      {/* DELETE TIMETABLE ENTRY CONFIRMATION */}
+      <ConfirmDialog
+        open={timetableEntryToDelete !== null}
+        title="Delete timetable class"
+        description={
+          timetableEntryToDelete
+            ? `Delete "${
+                timetableCourseToDelete?.name ?? "this class"
+              }" from the ${getDayName(
+                timetableEntryToDelete.day_of_week
+              )} timetable?\n\nThis cannot be undone.`
+            : ""
+        }
+        variant="danger"
+        confirmLabel="Delete class"
+        loading={
+          timetableEntryToDelete !== null &&
+          deletingTimetableId === timetableEntryToDelete.id
+        }
+        onConfirm={confirmDeleteTimetable}
+        onCancel={() => {
+          if (!deletingTimetableId) {
+            setTimetableEntryToDelete(null);
+          }
+        }}
+      />
     </main>
   );
 }

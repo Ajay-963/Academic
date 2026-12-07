@@ -1,5 +1,14 @@
 "use client";
 
+import { Card, CardHeader, CardTitle } from "@/app/components/ui/Card";
+import {
+  ArrowRightIcon,
+  BookOpenIcon,
+  CalendarIcon,
+  ClockIcon,
+  MapPinIcon,
+} from "@/app/components/ui/Icons";
+import StatusBadge from "@/app/components/ui/StatusBadge";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 
@@ -13,10 +22,7 @@ type TodaysClassesProps = {
   courses: TimetableCourse[];
 };
 
-type ClassStatus =
-  | "completed"
-  | "ongoing"
-  | "upcoming";
+type ClassStatus = "completed" | "ongoing" | "upcoming";
 
 const DAY_NAMES = [
   "Sunday",
@@ -29,22 +35,13 @@ const DAY_NAMES = [
 ];
 
 function timeToMinutes(time: string) {
-  const [hours, minutes] = time
-    .slice(0, 5)
-    .split(":")
-    .map(Number);
-
+  const [hours, minutes] = time.slice(0, 5).split(":").map(Number);
   return hours * 60 + minutes;
 }
 
 function formatTime(time: string) {
-  const [hours, minutes] = time
-    .slice(0, 5)
-    .split(":")
-    .map(Number);
-
+  const [hours, minutes] = time.slice(0, 5).split(":").map(Number);
   const date = new Date();
-
   date.setHours(hours, minutes, 0, 0);
 
   return date.toLocaleTimeString([], {
@@ -53,35 +50,22 @@ function formatTime(time: string) {
   });
 }
 
-function formatTimeRange(
-  startTime: string,
-  endTime: string
-) {
-  return `${formatTime(startTime)} – ${formatTime(
-    endTime
-  )}`;
+function formatTimeRange(startTime: string, endTime: string) {
+  return `${formatTime(startTime)} – ${formatTime(endTime)}`;
 }
 
 function getStatus(
   entry: TimetableEntry,
   currentMinutes: number
 ): ClassStatus {
-  const start = timeToMinutes(
-    entry.start_time
-  );
-
-  const end = timeToMinutes(
-    entry.end_time
-  );
+  const start = timeToMinutes(entry.start_time);
+  const end = timeToMinutes(entry.end_time);
 
   if (currentMinutes >= end) {
     return "completed";
   }
 
-  if (
-    currentMinutes >= start &&
-    currentMinutes < end
-  ) {
+  if (currentMinutes >= start && currentMinutes < end) {
     return "ongoing";
   }
 
@@ -92,8 +76,7 @@ export default function TodaysClasses({
   entries,
   courses,
 }: TodaysClassesProps) {
-  const [currentTime, setCurrentTime] =
-    useState(() => new Date());
+  const [currentTime, setCurrentTime] = useState(() => new Date());
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -108,117 +91,92 @@ export default function TodaysClasses({
   const today = currentTime.getDay();
 
   const currentMinutes =
-    currentTime.getHours() * 60 +
-    currentTime.getMinutes();
+    currentTime.getHours() * 60 + currentTime.getMinutes();
 
   const todaysEntries = useMemo(() => {
     return entries
-      .filter(
-        (entry) =>
-          entry.day_of_week === today
-      )
+      .filter((entry) => entry.day_of_week === today)
       .sort((a, b) => {
-        return (
-          timeToMinutes(a.start_time) -
-          timeToMinutes(b.start_time)
-        );
+        return timeToMinutes(a.start_time) - timeToMinutes(b.start_time);
       });
   }, [entries, today]);
 
-  const dayName =
-    DAY_NAMES[today] ?? "Today";
+  const dayName = DAY_NAMES[today] ?? "Today";
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
-      {/* HEADER */}
-      <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-700">
-        <div>
-          <div className="flex items-center gap-2">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-lg dark:bg-slate-800">
-              📚
-            </div>
+    <Card padding="none" className="overflow-hidden">
+      <CardHeader className="border-b border-border px-5 py-4 sm:items-center sm:px-6">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-muted text-foreground">
+            <BookOpenIcon className="h-4 w-4" />
+          </div>
 
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Today&apos;s Classes
-              </h2>
-
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                {dayName}
-              </p>
-            </div>
+          <div>
+            <CardTitle>Today&apos;s Classes</CardTitle>
+            <p className="text-xs font-medium text-muted">{dayName}</p>
           </div>
         </div>
 
         <Link
           href="/semester"
-          className="inline-flex items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="inline-flex min-h-9 w-fit items-center justify-center gap-1.5 rounded-xl border border-border-strong bg-surface px-3.5 py-2 text-xs font-medium text-foreground transition hover:bg-surface-muted"
         >
-          View Full Timetable
-          <span className="ml-2">→</span>
+          <span>View full timetable</span>
+          <ArrowRightIcon className="h-3.5 w-3.5" />
         </Link>
-      </div>
+      </CardHeader>
 
-      {/* CONTENT */}
-      <div className="p-5">
+      <div className="p-5 sm:p-6">
         {todaysEntries.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-5 py-8 text-center dark:border-slate-700 dark:bg-slate-800/60">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-white text-xl shadow-sm dark:bg-slate-900">
-              🎉
+          <div className="rounded-xl border border-dashed border-border bg-surface-muted/50 px-5 py-8 text-center">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-surface text-muted-strong">
+              <CalendarIcon className="h-5 w-5" />
             </div>
 
-            <h3 className="mt-3 text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h3 className="mt-3 text-sm font-semibold text-foreground">
               No classes today
             </h3>
 
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              You have no classes scheduled
-              for today.
+            <p className="mt-1 text-sm text-muted">
+              You have no classes scheduled for {dayName}.
             </p>
           </div>
         ) : (
           <div className="space-y-3">
             {todaysEntries.map((entry) => {
               const course = courses.find(
-                (item) =>
-                  item.id ===
-                  entry.course_id
+                (item) => item.id === entry.course_id
               );
 
-              const status = getStatus(
-                entry,
-                currentMinutes
-              );
+              const status = getStatus(entry, currentMinutes);
 
               return (
                 <div
                   key={entry.id}
                   className={`relative overflow-hidden rounded-xl border p-4 transition ${
                     status === "ongoing"
-                      ? "border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30"
+                      ? "border-indigo-500/30 bg-indigo-500/5"
                       : status === "completed"
-                        ? "border-slate-200 bg-slate-50/70 opacity-70 dark:border-slate-700 dark:bg-slate-800/50"
-                        : "border-slate-200 bg-white hover:border-slate-300 hover:shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:hover:border-slate-600"
+                        ? "border-border bg-surface-muted/40 opacity-75"
+                        : "border-border bg-surface hover:border-border-strong"
                   }`}
                 >
-                  {status ===
-                    "ongoing" && (
-                    <div className="absolute inset-y-0 left-0 w-1 bg-emerald-500" />
+                  {status === "ongoing" && (
+                    <div
+                      className="absolute inset-y-0 left-0 w-1 bg-accent"
+                      aria-hidden="true"
+                    />
                   )}
 
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
                     {/* TIME */}
-                    <div className="shrink-0 sm:w-32">
-                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {formatTime(
-                          entry.start_time
-                        )}
+                    <div className="shrink-0 sm:w-28">
+                      <div className="text-sm font-semibold text-foreground">
+                        {formatTime(entry.start_time)}
                       </div>
 
-                      <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                        {formatTime(
-                          entry.end_time
-                        )}
+                      <div className="mt-0.5 text-xs text-muted">
+                        {formatTime(entry.end_time)}
                       </div>
                     </div>
 
@@ -226,75 +184,57 @@ export default function TodaysClasses({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <h3
-                          className={`text-base font-semibold ${
-                            status ===
-                            "completed"
-                              ? "text-slate-600 dark:text-slate-400"
-                              : "text-slate-900 dark:text-slate-100"
+                          className={`text-sm font-semibold sm:text-base ${
+                            status === "completed"
+                              ? "text-muted-strong"
+                              : "text-foreground"
                           }`}
                         >
-                          {course?.name ??
-                            "Unknown Course"}
+                          {course?.name ?? "Unknown Course"}
                         </h3>
 
-                        {status ===
-                          "ongoing" && (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300">
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                            Ongoing
-                          </span>
-                        )}
-
-                        {status ===
-                          "upcoming" && (
-                          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                            Upcoming
-                          </span>
-                        )}
-
-                        {status ===
-                          "completed" && (
-                          <span className="rounded-full bg-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-500 dark:bg-slate-700 dark:text-slate-400">
-                            Completed
-                          </span>
-                        )}
+                        <StatusBadge
+                          variant={status}
+                          label={
+                            status === "ongoing"
+                              ? "Ongoing"
+                              : status === "completed"
+                                ? "Completed"
+                                : "Upcoming"
+                          }
+                          size="sm"
+                        />
                       </div>
 
                       {course?.code && (
-                        <p className="mt-1 text-sm font-medium text-slate-500 dark:text-slate-400">
-                          {course.code}
-                          {course.instructor
-                            ? ` · ${course.instructor}`
-                            : ""}
+                        <p className="mt-1 text-xs font-medium text-muted">
+                          <span className="font-mono text-muted-strong">
+                            {course.code}
+                          </span>
+                          {course.instructor ? ` · ${course.instructor}` : ""}
                         </p>
                       )}
 
                       {entry.venue && (
-                        <p className="mt-2 flex items-center gap-1.5 text-sm text-slate-600 dark:text-slate-300">
-                          <span aria-hidden="true">
-                            📍
-                          </span>
-                          <span className="break-words">
-                            {entry.venue}
-                          </span>
+                        <p className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-muted-strong">
+                          <MapPinIcon className="h-3.5 w-3.5 shrink-0 text-muted" />
+                          <span className="break-words">{entry.venue}</span>
                         </p>
                       )}
 
                       {entry.notes && (
-                        <p className="mt-2 break-words text-xs leading-5 text-slate-500 dark:text-slate-400">
+                        <p className="mt-1.5 break-words text-xs leading-5 text-muted">
                           {entry.notes}
                         </p>
                       )}
                     </div>
 
                     {/* RANGE */}
-                    <div className="hidden shrink-0 text-right sm:block">
-                      <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
-                        {formatTimeRange(
-                          entry.start_time,
-                          entry.end_time
-                        )}
-                      </p>
+                    <div className="hidden shrink-0 items-center gap-1.5 text-right text-xs font-medium text-muted-strong sm:flex">
+                      <ClockIcon className="h-3.5 w-3.5 text-muted" />
+                      <span>
+                        {formatTimeRange(entry.start_time, entry.end_time)}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -303,6 +243,6 @@ export default function TodaysClasses({
           </div>
         )}
       </div>
-    </section>
+    </Card>
   );
 }

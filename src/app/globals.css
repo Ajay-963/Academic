@@ -3,6 +3,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
+
   --background: #f8fafc;
   --foreground: #0f172a;
 
@@ -18,39 +20,61 @@
   --brand: #0f172a;
   --brand-foreground: #ffffff;
 
-  --success: #15803d;
-  --warning: #b45309;
+  --accent: #4f46e5;
+  --accent-foreground: #ffffff;
+
+  --success: #059669;
+  --warning: #d97706;
   --danger: #dc2626;
 
-  --ring: #94a3b8;
+  --ring: #4f46e5;
 }
 
 html.dark {
-  --background: #0f172a;
-  --foreground: #f1f5f9;
+  color-scheme: dark;
 
-  --surface: #1e293b;
-  --surface-muted: #172033;
+  --background: #090d16;
+  --foreground: #f8fafc;
 
-  --border: #334155;
-  --border-strong: #475569;
+  --surface: #111827;
+  --surface-muted: #1a2234;
+
+  --border: #1f2937;
+  --border-strong: #334155;
 
   --muted: #94a3b8;
   --muted-strong: #cbd5e1;
 
-  --brand: #ffffff;
+  --brand: #f8fafc;
   --brand-foreground: #0f172a;
 
-  --success: #4ade80;
+  --accent: #818cf8;
+  --accent-foreground: #090d16;
+
+  --success: #34d399;
   --warning: #fbbf24;
   --danger: #f87171;
 
-  --ring: #64748b;
+  --ring: #818cf8;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-muted: var(--muted);
+  --color-muted-strong: var(--muted-strong);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-ring: var(--ring);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
@@ -69,9 +93,6 @@ body {
   font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  transition:
-    background-color 0.2s ease,
-    color 0.2s ease;
 }
 
 button,
@@ -97,11 +118,11 @@ select:focus-visible {
 }
 
 ::selection {
-  background: #cbd5e1;
+  background: #e0e7ff;
   color: #0f172a;
 }
 
 html.dark ::selection {
-  background: #475569;
+  background: #312e81;
   color: #f8fafc;
 }
