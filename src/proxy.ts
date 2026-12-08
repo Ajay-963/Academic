@@ -44,6 +44,7 @@ export async function proxy(request: NextRequest) {
     "/semester",
     "/courses",
     "/absences",
+    "/analytics",
     "/profile",
     "/settings",
   ];
@@ -72,6 +73,7 @@ export const config = {
     "/semester/:path*",
     "/courses/:path*",
     "/absences/:path*",
+    "/analytics/:path*",
     "/profile/:path*",
     "/settings/:path*",
   ],

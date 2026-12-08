@@ -19,6 +19,7 @@ import PageContainer from "@/app/components/ui/PageContainer";
 import PageHeader from "@/app/components/ui/PageHeader";
 import { AbsencesSkeleton } from "@/app/components/ui/Skeletons";
 import StatusBadge from "@/app/components/ui/StatusBadge";
+import { getCourseAllowanceBadgeState } from "@/lib/analytics/course-ui-status";
 import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
@@ -306,17 +307,17 @@ export default function AbsencesPage() {
     ? Math.max(selectedCourse.max_absences - selectedCourseAbsences, 0)
     : 0;
 
-  const limitReached =
-    !!selectedCourse && selectedCourseAbsences >= selectedCourse.max_absences;
+  const selectedCourseUi = selectedCourse
+    ? getCourseAllowanceBadgeState(
+        selectedCourse.max_absences,
+        selectedCourseAbsences
+      )
+    : null;
+
+  const limitReached = !!selectedCourseUi && selectedCourseUi.blocksNewAbsence;
 
   const gettingClose =
-    !!selectedCourse && !limitReached && selectedCourseRemaining <= 2;
-
-  const courseStatus = limitReached
-    ? "Limit Reached"
-    : gettingClose
-      ? "Getting Close"
-      : "Safe";
+    !!selectedCourseUi && selectedCourseUi.isGettingClose;
 
   // =========================================================
   // ABSENCE SUMMARY
@@ -325,7 +326,10 @@ export default function AbsencesPage() {
   const totalAbsences = absences.length;
 
   const coursesAtLimit = courses.filter((course) => {
-    return getAbsenceCountByCourse(course.id) >= course.max_absences;
+    return getCourseAllowanceBadgeState(
+      course.max_absences,
+      getAbsenceCountByCourse(course.id)
+    ).requiresAttention;
   }).length;
 
   const coursesGettingClose = courses.filter((course) => {
@@ -471,7 +475,9 @@ export default function AbsencesPage() {
 
     if (currentAbsenceCount >= course.max_absences) {
       showMessage(
-        `Maximum absence limit reached for ${course.name}.`,
+        course.max_absences === 0
+          ? `No absences are allowed for ${course.name}.`
+          : `Maximum absence limit reached for ${course.name}.`,
         "error"
       );
       return;
@@ -621,7 +627,9 @@ export default function AbsencesPage() {
 
     if (absenceCountForTargetCourse >= course.max_absences) {
       showMessage(
-        `Maximum absence limit reached for ${course.name}.`,
+        course.max_absences === 0
+          ? `No absences are allowed for ${course.name}.`
+          : `Maximum absence limit reached for ${course.name}.`,
         "error"
       );
       return;
@@ -1054,21 +1062,15 @@ export default function AbsencesPage() {
                   )}
 
                   {/* SELECTED COURSE STATUS */}
-                  {selectedCourse && (
+                  {selectedCourse && selectedCourseUi && (
                     <div className="mt-3 rounded-xl border border-border bg-surface-muted/50 p-4">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold uppercase tracking-wider text-muted">
                           Allowance status
                         </span>
                         <StatusBadge
-                          variant={
-                            limitReached
-                              ? "danger"
-                              : gettingClose
-                                ? "warning"
-                                : "safe"
-                          }
-                          label={courseStatus}
+                          variant={selectedCourseUi.badgeVariant}
+                          label={selectedCourseUi.label}
                           size="sm"
                         />
                       </div>
@@ -1102,9 +1104,19 @@ export default function AbsencesPage() {
                         </div>
                       </div>
 
-                      {limitReached && (
+                      {selectedCourseUi.isNoAllowance &&
+                        !selectedCourseUi.isExceeded && (
+                          <AlertBanner variant="info" className="mt-3">
+                            Zero absences are allowed for this course. New
+                            absences cannot be recorded.
+                          </AlertBanner>
+                        )}
+
+                      {selectedCourseUi.requiresAttention && (
                         <AlertBanner variant="error" className="mt-3">
-                          Maximum absence limit reached for this course.
+                          {selectedCourseUi.isExceeded
+                            ? "Absence allowance exceeded for this course."
+                            : "Maximum absence limit reached for this course."}
                         </AlertBanner>
                       )}
 
@@ -1250,7 +1262,10 @@ export default function AbsencesPage() {
                         : editingId
                           ? "Save changes"
                           : limitReached
-                            ? "Absence limit reached"
+                            ? selectedCourseUi?.isNoAllowance &&
+                              !selectedCourseUi.isExceeded
+                              ? "No absences allowed"
+                              : "Absence limit reached"
                             : "Record absence"}
                     </span>
                   </button>

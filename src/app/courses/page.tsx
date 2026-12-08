@@ -19,6 +19,7 @@ import PageContainer from "@/app/components/ui/PageContainer";
 import PageHeader from "@/app/components/ui/PageHeader";
 import { CoursesSkeleton } from "@/app/components/ui/Skeletons";
 import StatusBadge from "@/app/components/ui/StatusBadge";
+import { getCourseAllowanceBadgeState } from "@/lib/analytics/course-ui-status";
 import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
@@ -777,13 +778,11 @@ export default function CoursesPage() {
                   ) : (
                     <div className="space-y-4">
                       {courses.map((course) => {
-                        const remaining = Math.max(
-                          course.max_absences - course.absence_count,
-                          0
+                        const allowanceUi = getCourseAllowanceBadgeState(
+                          course.max_absences,
+                          course.absence_count
                         );
-                        const limitReached =
-                          course.absence_count >= course.max_absences;
-                        const gettingClose = !limitReached && remaining <= 2;
+                        const remaining = allowanceUi.remaining;
 
                         const percentage =
                           course.max_absences > 0
@@ -792,7 +791,9 @@ export default function CoursesPage() {
                                   100,
                                 100
                               )
-                            : 0;
+                            : allowanceUi.isExceeded
+                              ? 100
+                              : 0;
 
                         const isEditingThis = editingId === course.id;
 
@@ -823,25 +824,11 @@ export default function CoursesPage() {
                                 )}
                               </div>
 
-                              {limitReached ? (
-                                <StatusBadge
-                                  variant="danger"
-                                  label="Limit Reached"
-                                  size="sm"
-                                />
-                              ) : gettingClose ? (
-                                <StatusBadge
-                                  variant="warning"
-                                  label="Getting Close"
-                                  size="sm"
-                                />
-                              ) : (
-                                <StatusBadge
-                                  variant="safe"
-                                  label="Safe"
-                                  size="sm"
-                                />
-                              )}
+                              <StatusBadge
+                                variant={allowanceUi.badgeVariant}
+                                label={allowanceUi.label}
+                                size="sm"
+                              />
                             </div>
 
                             {/* STATS & PROGRESS */}
@@ -877,11 +864,13 @@ export default function CoursesPage() {
                             <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-border">
                               <div
                                 className={`h-full rounded-full transition-all ${
-                                  limitReached
+                                  allowanceUi.badgeVariant === "danger"
                                     ? "bg-danger"
-                                    : gettingClose
+                                    : allowanceUi.badgeVariant === "warning"
                                       ? "bg-warning"
-                                      : "bg-success"
+                                      : allowanceUi.badgeVariant === "neutral"
+                                        ? "bg-muted"
+                                        : "bg-success"
                                 }`}
                                 style={{
                                   width: `${percentage}%`,
@@ -889,13 +878,23 @@ export default function CoursesPage() {
                               />
                             </div>
 
-                            {limitReached && (
+                            {allowanceUi.requiresAttention && (
                               <AlertBanner variant="error" className="mt-4">
-                                Maximum absence limit reached.
+                                {allowanceUi.isExceeded
+                                  ? "Absence allowance exceeded."
+                                  : "Maximum absence limit reached."}
                               </AlertBanner>
                             )}
 
-                            {gettingClose && (
+                            {allowanceUi.isNoAllowance &&
+                              !allowanceUi.isExceeded && (
+                                <AlertBanner variant="info" className="mt-4">
+                                  No absences allowed in this course (0 allowed,
+                                  0 logged).
+                                </AlertBanner>
+                              )}
+
+                            {allowanceUi.isGettingClose && (
                               <AlertBanner variant="warning" className="mt-4">
                                 Warning: only {remaining}{" "}
                                 {remaining === 1 ? "absence" : "absences"}{" "}

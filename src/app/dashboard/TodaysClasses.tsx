@@ -16,6 +16,10 @@ import type {
   TimetableCourse,
   TimetableEntry,
 } from "../semester/timetable-types";
+import {
+  getWeekdayNameForJsDay,
+  selectEntriesForJsWeekday,
+} from "./todays-classes-utils";
 
 type TodaysClassesProps = {
   entries: TimetableEntry[];
@@ -23,16 +27,6 @@ type TodaysClassesProps = {
 };
 
 type ClassStatus = "completed" | "ongoing" | "upcoming";
-
-const DAY_NAMES = [
-  "Sunday",
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-];
 
 function timeToMinutes(time: string) {
   const [hours, minutes] = time.slice(0, 5).split(":").map(Number);
@@ -93,15 +87,12 @@ export default function TodaysClasses({
   const currentMinutes =
     currentTime.getHours() * 60 + currentTime.getMinutes();
 
-  const todaysEntries = useMemo(() => {
-    return entries
-      .filter((entry) => entry.day_of_week === today)
-      .sort((a, b) => {
-        return timeToMinutes(a.start_time) - timeToMinutes(b.start_time);
-      });
-  }, [entries, today]);
+  const todaysEntries = useMemo(
+    () => selectEntriesForJsWeekday(entries, today),
+    [entries, today]
+  );
 
-  const dayName = DAY_NAMES[today] ?? "Today";
+  const dayName = getWeekdayNameForJsDay(today);
 
   return (
     <Card padding="none" className="overflow-hidden">

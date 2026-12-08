@@ -13,9 +13,11 @@ import {
 import PageContainer from "@/app/components/ui/PageContainer";
 import PageHeader from "@/app/components/ui/PageHeader";
 import { DashboardSkeleton } from "@/app/components/ui/Skeletons";
-import StatusBadge, {
-  type StatusBadgeVariant,
-} from "@/app/components/ui/StatusBadge";
+import StatusBadge from "@/app/components/ui/StatusBadge";
+import {
+  evaluateDashboardCourseHealth,
+  getCourseAllowanceBadgeState,
+} from "@/lib/analytics/course-ui-status";
 import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
@@ -42,11 +44,6 @@ type Absence = {
   course_id: string;
   date: string;
   note: string | null;
-};
-
-type CourseStatus = {
-  label: string;
-  variant: StatusBadgeVariant;
 };
 
 export default function DashboardPage() {
@@ -219,113 +216,21 @@ export default function DashboardPage() {
     return absences.filter((absence) => absence.course_id === courseId).length;
   }
 
-  function getCourseStatus(course: Course): CourseStatus {
-    const absenceCount = getCourseAbsenceCount(course.id);
-    const remaining = Math.max(course.max_absences - absenceCount, 0);
-
-    if (remaining === 0) {
-      return {
-        label: "Limit Reached",
-        variant: "danger",
-      };
-    }
-
-    if (remaining <= 2) {
-      return {
-        label: "Getting Close",
-        variant: "warning",
-      };
-    }
-
-    return {
-      label: "Safe",
-      variant: "safe",
-    };
-  }
-
   // =========================================================
   // SEMESTER HEALTH
   // =========================================================
 
-  const safeCourses = courses.filter((course) => {
-    const remaining = Math.max(
-      course.max_absences - getCourseAbsenceCount(course.id),
-      0
-    );
-    return remaining > 2;
-  });
-
-  const warningCourses = courses.filter((course) => {
-    const remaining = Math.max(
-      course.max_absences - getCourseAbsenceCount(course.id),
-      0
-    );
-    return remaining >= 1 && remaining <= 2;
-  });
-
-  const limitReachedCourses = courses.filter((course) => {
-    const remaining = Math.max(
-      course.max_absences - getCourseAbsenceCount(course.id),
-      0
-    );
-    return remaining === 0;
-  });
-
-  function getOverallHealth(): {
-    title: string;
-    description: string;
-    alertVariant: "error" | "warning" | "success" | "info";
-    badgeVariant: StatusBadgeVariant;
-  } {
-    if (!semester) {
-      return {
-        title: "No Active Semester",
-        description:
-          "Create or activate a semester to start tracking your attendance.",
-        alertVariant: "info",
-        badgeVariant: "inactive",
-      };
-    }
-
-    if (limitReachedCourses.length > 0) {
-      return {
-        title: "Attention Needed",
-        description:
-          "One or more courses have reached their maximum absence limit.",
-        alertVariant: "error",
-        badgeVariant: "danger",
-      };
-    }
-
-    if (warningCourses.length > 0) {
-      return {
-        title: "Be Careful",
-        description:
-          "You are getting close to the absence limit in one or more courses.",
-        alertVariant: "warning",
-        badgeVariant: "warning",
-      };
-    }
-
-    if (courses.length > 0) {
-      return {
-        title: "Good",
-        description:
-          "Your current absence allowance looks comfortable across all courses.",
-        alertVariant: "success",
-        badgeVariant: "safe",
-      };
-    }
-
-    return {
-      title: "No Courses",
-      description: "Add courses to start tracking your semester health.",
-      alertVariant: "info",
-      badgeVariant: "neutral",
-    };
-  }
-
-  const overallHealth = getOverallHealth();
+  const {
+    safeCourses,
+    warningCourses,
+    attentionCourses: limitReachedCourses,
+    noAllowanceCourses,
+    overallHealth,
+  } = evaluateDashboardCourseHealth(
+    courses,
+    (course) => getCourseAbsenceCount(course.id),
+    Boolean(semester)
+  );
 
   // =========================================================
   // LOADING
@@ -690,16 +595,24 @@ export default function DashboardPage() {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {limitReachedCourses.map((course) => (
-                      <AlertBanner
-                        key={`limit-${course.id}`}
-                        variant="error"
-                        title={course.name}
-                      >
-                        You have reached the maximum absence limit. Avoid
-                        further absences in this course.
-                      </AlertBanner>
-                    ))}
+                    {limitReachedCourses.map((course) => {
+                      const uiState = getCourseAllowanceBadgeState(
+                        course.max_absences,
+                        getCourseAbsenceCount(course.id)
+                      );
+
+                      return (
+                        <AlertBanner
+                          key={`limit-${course.id}`}
+                          variant="error"
+                          title={course.name}
+                        >
+                          {uiState.isExceeded
+                            ? "Absence allowance has been exceeded for this course. Avoid further absences."
+                            : "You have reached the maximum absence limit. Avoid further absences in this course."}
+                        </AlertBanner>
+                      );
+                    })}
 
                     {warningCourses.map((course) => {
                       const remaining = Math.max(
@@ -719,6 +632,17 @@ export default function DashboardPage() {
                         </AlertBanner>
                       );
                     })}
+
+                    {noAllowanceCourses.map((course) => (
+                      <AlertBanner
+                        key={`zero-${course.id}`}
+                        variant="info"
+                        title={course.name}
+                      >
+                        No absences allowed in this course (0 allowed, 0
+                        logged).
+                      </AlertBanner>
+                    ))}
 
                     {safeCourses.length > 0 &&
                       limitReachedCourses.length === 0 &&
@@ -804,18 +728,24 @@ export default function DashboardPage() {
                     <div className="grid gap-4 md:grid-cols-2">
                       {courses.map((course) => {
                         const absenceCount = getCourseAbsenceCount(course.id);
-                        const remaining = Math.max(
-                          course.max_absences - absenceCount,
-                          0
+                        const uiState = getCourseAllowanceBadgeState(
+                          course.max_absences,
+                          absenceCount
                         );
-                        const status = getCourseStatus(course);
+                        const remaining = uiState.remaining;
+                        const status = {
+                          label: uiState.label,
+                          variant: uiState.badgeVariant,
+                        };
                         const percentage =
                           course.max_absences > 0
                             ? Math.min(
                                 (absenceCount / course.max_absences) * 100,
                                 100
                               )
-                            : 0;
+                            : status.variant === "danger"
+                              ? 100
+                              : 0;
 
                         return (
                           <div
@@ -850,11 +780,13 @@ export default function DashboardPage() {
                               <div className="h-2 overflow-hidden rounded-full bg-border">
                                 <div
                                   className={`h-full rounded-full transition-all ${
-                                    remaining === 0
+                                    status.variant === "danger"
                                       ? "bg-danger"
-                                      : remaining <= 2
+                                      : status.variant === "warning"
                                         ? "bg-warning"
-                                        : "bg-success"
+                                        : status.variant === "neutral"
+                                          ? "bg-muted"
+                                          : "bg-success"
                                   }`}
                                   style={{
                                     width: `${percentage}%`,
@@ -870,11 +802,16 @@ export default function DashboardPage() {
                                 remaining
                               </p>
 
-                              {remaining === 0 && (
-                                <span className="text-xs font-semibold text-danger">
-                                  No more absences
-                                </span>
-                              )}
+                              {remaining === 0 &&
+                                (uiState.isNoAllowance && !uiState.isExceeded ? (
+                                  <span className="text-xs font-medium text-muted">
+                                    Zero-absence policy
+                                  </span>
+                                ) : (
+                                  <span className="text-xs font-semibold text-danger">
+                                    No more absences
+                                  </span>
+                                ))}
                             </div>
                           </div>
                         );

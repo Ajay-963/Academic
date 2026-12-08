@@ -239,3 +239,45 @@ export function SettingsSkeleton() {
     </PageContainer>
   );
 }
+
+export function AnalyticsSkeleton() {
+  return (
+    <PageContainer aria-busy="true" aria-label="Loading analytics">
+      <HeaderSkeleton />
+
+      <Card variant="muted">
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <Skeleton className="h-4 w-28" />
+            <Skeleton className="mt-2 h-11 w-full rounded-xl" />
+          </div>
+          <div>
+            <Skeleton className="h-4 w-28" />
+            <Skeleton className="mt-2 h-11 w-full rounded-xl" />
+          </div>
+        </div>
+      </Card>
+
+      <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {Array.from({ length: 4 }, (_, index) => (
+          <Card key={index} padding="md">
+            <Skeleton className="h-3.5 w-24" />
+            <Skeleton className="mt-3 h-7 w-20" />
+            <Skeleton className="mt-2 h-3.5 w-32" />
+          </Card>
+        ))}
+      </div>
+
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <Card>
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="mt-4 h-48 w-full rounded-xl" />
+        </Card>
+        <Card>
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="mt-4 h-48 w-full rounded-xl" />
+        </Card>
+      </div>
+    </PageContainer>
+  );
+}

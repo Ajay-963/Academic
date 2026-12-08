@@ -2,6 +2,7 @@
 
 import AcademicLogo from "@/app/components/AcademicLogo";
 import {
+  BarChartIcon,
   BookOpenIcon,
   CalendarIcon,
   ChevronDownIcon,
@@ -50,6 +51,11 @@ const navigationItems: NavigationItem[] = [
     label: "Absences",
     href: "/absences",
     icon: ClipboardCheckIcon,
+  },
+  {
+    label: "Analytics",
+    href: "/analytics",
+    icon: BarChartIcon,
   },
 ];
 
